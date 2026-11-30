@@ -107,6 +107,21 @@ class TestNotebookParser(unittest.TestCase):
         self.assertTrue(result.calls)
         nb_path.unlink()
 
+    def test_keeps_cells_that_libcst_can_parse(self):
+        nb_path = _write_notebook(
+            [
+                {
+                    "cell_type": "code",
+                    "source": ["type Row = dict[str, str]\n", "import openai"],
+                    "metadata": {},
+                },
+            ]
+        )
+        code = extract_code_from_notebook(nb_path)
+        self.assertIn("type Row = dict[str, str]", code)
+        self.assertNotIn("# NON-PYTHON:", code)
+        nb_path.unlink()
+
     def test_empty_notebook(self):
         nb_path = _write_notebook([])
         code = extract_code_from_notebook(nb_path)

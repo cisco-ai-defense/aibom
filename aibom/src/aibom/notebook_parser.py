@@ -23,12 +23,13 @@ the existing LibCST parser.
 
 from __future__ import annotations
 
-import ast
 import json
 import logging
 import warnings
 from pathlib import Path
 from typing import Union
+
+import libcst as cst
 
 LOGGER = logging.getLogger(__name__)
 
@@ -80,8 +81,8 @@ def extract_code_from_notebook(notebook_path: Union[str, Path]) -> str:
         try:
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore", SyntaxWarning)
-                ast.parse(cell_code)
-        except (SyntaxError, ValueError):
+                cst.parse_module(cell_code)
+        except cst.ParserSyntaxError:
             cell_code = "\n".join(
                 f"# NON-PYTHON: {line}" for line in source.splitlines()
             )
