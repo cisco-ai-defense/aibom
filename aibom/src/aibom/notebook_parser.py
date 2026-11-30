@@ -23,8 +23,10 @@ the existing LibCST parser.
 
 from __future__ import annotations
 
+import ast
 import json
 import logging
+import warnings
 from pathlib import Path
 from typing import Union
 
@@ -36,7 +38,10 @@ def extract_code_from_notebook(notebook_path: Union[str, Path]) -> str:
 
     Each cell is separated by a blank line so that line numbers roughly
     correspond to the original notebook structure.  IPython magic lines
-    (``%`` / ``!``) are commented out to avoid LibCST parse errors.
+    (``%`` / ``!``) are commented out to avoid LibCST parse errors.  A cell
+    that is still not valid Python (for example a ``%%bash`` cell or
+    ``files = !ls``) is commented out as a whole, so that one such cell does
+    not stop the rest of the notebook from being parsed.
 
     Args:
         notebook_path: Path to the ``.ipynb`` file.
@@ -71,6 +76,16 @@ def extract_code_from_notebook(notebook_path: Union[str, Path]) -> str:
             else:
                 cleaned_lines.append(line)
 
-        code_blocks.append("\n".join(cleaned_lines))
+        cell_code = "\n".join(cleaned_lines)
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", SyntaxWarning)
+                ast.parse(cell_code)
+        except (SyntaxError, ValueError):
+            cell_code = "\n".join(
+                f"# NON-PYTHON: {line}" for line in source.splitlines()
+            )
+
+        code_blocks.append(cell_code)
 
     return "\n\n".join(code_blocks)

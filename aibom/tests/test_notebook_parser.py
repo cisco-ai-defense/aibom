@@ -61,6 +61,52 @@ class TestNotebookParser(unittest.TestCase):
         self.assertIn("import foo", code)
         nb_path.unlink()
 
+    def test_comments_out_cells_that_are_not_python(self):
+        nb_path = _write_notebook(
+            [
+                {
+                    "cell_type": "code",
+                    "source": ["%%bash\n", "if [ -f x ]; then echo hi; fi"],
+                    "metadata": {},
+                },
+                {"cell_type": "code", "source": ["files = !ls"], "metadata": {}},
+                {"cell_type": "code", "source": ["import openai"], "metadata": {}},
+            ]
+        )
+        code = extract_code_from_notebook(nb_path)
+        self.assertIn("# NON-PYTHON: if [ -f x ]; then echo hi; fi", code)
+        self.assertIn("# NON-PYTHON: files = !ls", code)
+        self.assertIn("import openai", code)
+        nb_path.unlink()
+
+    def test_non_python_cell_does_not_hide_other_cells_from_parser(self):
+        from aibom.cst_parser import parse_source_code
+
+        nb_path = _write_notebook(
+            [
+                {"cell_type": "code", "source": ["%%bash\n", "ls -la"], "metadata": {}},
+                {"cell_type": "code", "source": ["OpenAI?"], "metadata": {}},
+                {
+                    "cell_type": "code",
+                    "source": ["if True:\n", "    %time x = 1"],
+                    "metadata": {},
+                },
+                {
+                    "cell_type": "code",
+                    "source": [
+                        "from openai import OpenAI\n",
+                        "client = OpenAI()\n",
+                        'client.chat.completions.create(model="gpt-4o")\n',
+                    ],
+                    "metadata": {},
+                },
+            ]
+        )
+        result = parse_source_code(str(nb_path), extract_code_from_notebook(nb_path))
+        self.assertTrue(any("openai" in stmt for _line, stmt in result.imports))
+        self.assertTrue(result.calls)
+        nb_path.unlink()
+
     def test_empty_notebook(self):
         nb_path = _write_notebook([])
         code = extract_code_from_notebook(nb_path)
