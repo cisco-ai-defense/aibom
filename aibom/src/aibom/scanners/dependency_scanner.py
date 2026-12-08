@@ -280,6 +280,24 @@ def _parse_pep508_name_version(spec: str) -> tuple[str, str, bool, Optional[str]
     return name, ver_part, False, None
 
 
+_REQUIREMENT_COMMENT = re.compile(r"(?:^|\s)#.*$")
+_REQUIREMENT_OPTION = re.compile(r"\s+--[A-Za-z].*$")
+
+
+def _strip_requirement_options(line: str) -> str:
+    """Requirement line without its comment and per-requirement options.
+
+    pip starts a comment at a ``#`` that begins the line or follows whitespace,
+    and allows options such as ``--hash=sha256:...`` after the requirement
+    (pip-compile writes them on continuation lines). Neither is part of the
+    version specifier.
+    """
+    line = _REQUIREMENT_COMMENT.sub("", line).strip()
+    if line.startswith("-"):
+        return line
+    return _REQUIREMENT_OPTION.sub("", line)
+
+
 def _parse_requirements_txt(
     text: str, base_dir: Path, visited: Optional[set[Path]] = None
 ) -> list[tuple[str, str, int, Optional[str], str]]:
@@ -292,8 +310,13 @@ def _parse_requirements_txt(
         line = lines[i]
         lineno = i + 1
         i += 1
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
+        while (
+            line.endswith("\\") and not line.lstrip().startswith("#") and i < len(lines)
+        ):
+            line = line[:-1] + " " + lines[i]
+            i += 1
+        stripped = _strip_requirement_options(line)
+        if not stripped:
             continue
         if stripped.startswith("-r ") or stripped.startswith("--requirement "):
             inc = stripped.split(None, 1)[1].strip()
