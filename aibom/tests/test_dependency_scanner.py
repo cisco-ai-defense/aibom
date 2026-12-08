@@ -23,6 +23,32 @@ class TestDependencyScanner:
         assert "openai" in names
         assert "langchain-core" in names
 
+    def test_requirements_txt_comments_and_hashes_keep_pinned_version(
+        self, tmp_path: Path
+    ) -> None:
+        comps, _ = run_scanner(
+            DependencyScanner,
+            tmp_path,
+            {
+                "requirements.txt": (
+                    "-r base.txt  # shared pins\n"
+                    "openai==1.30.0  # pinned for the API change\n"
+                    "anthropic==0.25.0 \\\n"
+                    "    --hash=sha256:0123abcd \\\n"
+                    "    --hash=sha256:4567ef89\n"
+                    "langchain-core==0.2.0 --hash=sha256:89abcdef\n"
+                ),
+                "base.txt": "crewai==0.30.0  # from base\n",
+            },
+        )
+        by_name = {c.name: c for c in comps}
+        assert by_name["openai"].sdk_version == "1.30.0"
+        assert by_name["openai"].metadata["version_spec"] == "1.30.0"
+        assert by_name["anthropic"].sdk_version == "0.25.0"
+        assert by_name["anthropic"].line_number == 3
+        assert by_name["langchain-core"].sdk_version == "0.2.0"
+        assert by_name["crewai"].sdk_version == "0.30.0"
+
     def test_parse_package_json_ai_packages(self, tmp_path: Path) -> None:
         comps, _ = run_scanner(
             DependencyScanner,
