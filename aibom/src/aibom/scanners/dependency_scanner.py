@@ -310,10 +310,14 @@ def _parse_requirements_txt(
         line = lines[i]
         lineno = i + 1
         i += 1
-        while (
-            line.endswith("\\") and not line.lstrip().startswith("#") and i < len(lines)
-        ):
-            line = line[:-1] + " " + lines[i]
+        # Join continuation lines the way pip does: drop the backslash without
+        # adding whitespace, and end the join at a comment line, even one that
+        # itself ends with a backslash.
+        while line.endswith("\\") and not line.lstrip().startswith("#"):
+            line = line[:-1]
+            if i >= len(lines) or lines[i].lstrip().startswith("#"):
+                break
+            line += lines[i]
             i += 1
         stripped = _strip_requirement_options(line)
         if not stripped:

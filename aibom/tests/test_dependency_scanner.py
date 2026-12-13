@@ -49,6 +49,39 @@ class TestDependencyScanner:
         assert by_name["langchain-core"].sdk_version == "0.2.0"
         assert by_name["crewai"].sdk_version == "0.30.0"
 
+    def test_requirements_txt_comment_line_ends_continuation(
+        self, tmp_path: Path
+    ) -> None:
+        comps, _ = run_scanner(
+            DependencyScanner,
+            tmp_path,
+            {
+                "requirements.txt": (
+                    "openai==1.30.0 \\\n"
+                    "# explanation \\\n"
+                    "anthropic==0.25.0\n"
+                    "langchain-core==0.2.0 \\\n"
+                ),
+            },
+        )
+        by_name = {c.name: c for c in comps}
+        assert by_name["openai"].sdk_version == "1.30.0"
+        assert by_name["anthropic"].sdk_version == "0.25.0"
+        assert by_name["anthropic"].line_number == 3
+        assert by_name["langchain-core"].sdk_version == "0.2.0"
+
+    def test_requirements_txt_continuation_joins_without_whitespace(
+        self, tmp_path: Path
+    ) -> None:
+        comps, _ = run_scanner(
+            DependencyScanner,
+            tmp_path,
+            {"requirements.txt": "openai==1.\\\n30.0\n"},
+        )
+        by_name = {c.name: c for c in comps}
+        assert by_name["openai"].sdk_version == "1.30.0"
+        assert by_name["openai"].line_number == 1
+
     def test_parse_package_json_ai_packages(self, tmp_path: Path) -> None:
         comps, _ = run_scanner(
             DependencyScanner,
