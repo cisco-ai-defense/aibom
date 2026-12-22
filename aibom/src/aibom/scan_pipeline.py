@@ -1204,6 +1204,7 @@ class ScanPipeline:
         output_file: str | None = None,
         llm_config: dict[str, Any] | None = None,
         kb_path: str | None = None,
+        sdk_version_pins: dict[str, str] | None = None,
         fail_on: Any | None = None,
         min_severity: Any | None = None,
         strict: bool = False,
@@ -1231,6 +1232,7 @@ class ScanPipeline:
         self.output_file = output_file
         self.llm_config = llm_config
         self.kb_path = kb_path
+        self.sdk_version_pins = dict(sdk_version_pins or {})
         self.fail_on = fail_on
         self.min_severity = min_severity
         self.strict = strict
@@ -1315,6 +1317,8 @@ class ScanPipeline:
             ctx_kwargs["llm_config"] = self.llm_config
         if self.kb_path is not None:
             ctx_kwargs["kb_path"] = self.kb_path
+        if self.sdk_version_pins:
+            ctx_kwargs["sdk_version_pins"] = self.sdk_version_pins
         if self.fail_on is not None:
             ctx_kwargs["fail_on"] = self.fail_on
         if self.min_severity is not None:

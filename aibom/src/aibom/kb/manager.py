@@ -25,6 +25,7 @@ import logging
 import os
 import re
 import shutil
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -57,6 +58,9 @@ MAX_SIGNATURE_BYTES = 64 * 1024
 MAX_PUBLIC_KEY_BYTES = 64 * 1024
 MAX_COMPRESSED_BYTES = 4 * 1024 * 1024 * 1024
 MAX_DECOMPRESSED_BYTES = 16 * 1024 * 1024 * 1024
+# The older SDK versions of a large catalog are published as a second signed file
+# next to the primary artifact, named by the manifest's ``sdk_catalog_history``.
+HISTORY_ARTIFACT = "sdk_catalog_history.duckdb.gz"
 _DIRECT_S3_HOST = re.compile(
     r"^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]\.s3\."
     r"[a-z]{2}-[a-z0-9-]+-[0-9]+\.amazonaws\.com$"
@@ -71,6 +75,15 @@ _REGIONAL_ENDPOINT_HINT = (
 
 class KBError(Exception):
     pass
+
+
+@dataclass(frozen=True)
+class _HistoryPayload:
+    """A fetched, not yet verified ``sdk_catalog_history`` artifact."""
+
+    compressed_part: Path
+    digest: bytes
+    signature_bytes: bytes
 
 
 class KBManager:
@@ -128,6 +141,20 @@ class KBManager:
 
     def _public_key_path(self, kb_version: str) -> Path:
         return self._local_kb_dir() / f"kb-{kb_version}.pub"
+
+    def _history_compressed_path(self, kb_version: str) -> Path:
+        return self._local_kb_dir() / f"kb-{kb_version}.history.duckdb.gz"
+
+    def _history_signature_path(self, kb_version: str) -> Path:
+        return self._local_kb_dir() / f"kb-{kb_version}.history.duckdb.gz.sig"
+
+    def history_duckdb_path(self, kb_version: str) -> Path:
+        """Local path of a KB version's older-SDK-version catalog.
+
+        The file exists only when the version's manifest declares
+        ``sdk_catalog_history``.
+        """
+        return self._local_kb_dir() / f"kb-{kb_version}.history.duckdb"
 
     def configured_pin(self) -> str | None:
         path = self._config_path()
@@ -338,6 +365,14 @@ class KBManager:
         if manifest.signature.algorithm == "ECDSA_SHA_256":
             expected["signature.public_key_url"] = prefix + "cosign.pub"
             values["signature.public_key_url"] = manifest.signature.public_key_url
+        history = manifest.sdk_catalog_history
+        if history is not None:
+            expected["sdk_catalog_history.url"] = prefix + HISTORY_ARTIFACT
+            expected["sdk_catalog_history.signature_url"] = (
+                prefix + HISTORY_ARTIFACT + ".sig"
+            )
+            values["sdk_catalog_history.url"] = history.url
+            values["sdk_catalog_history.signature_url"] = history.signature_url
         for field, value in values.items():
             self._validate_direct_s3_url(
                 value,
@@ -361,12 +396,48 @@ class KBManager:
                 f"Invalid CLI version in distribution contract: {exc}"
             ) from exc
         if installed < required:
-            raise KBError(
-                "This KB requires a newer CLI "
-                f"(installed {installed}, required {required}). "
-                "Upgrade with: pip install --upgrade cisco-aibom. "
-                f"Manifest: {manifest.duckdb.url.rsplit('/', 1)[0]}/manifest.json"
+            raise self._newer_cli_required(
+                installed,
+                required,
+                f"{manifest.duckdb.url.rsplit('/', 1)[0]}/manifest.json",
             )
+
+    def _newer_cli_required(
+        self, installed: Version, required: Version, manifest_url: str
+    ) -> KBError:
+        return KBError(
+            "This KB requires a newer CLI "
+            f"(installed {installed}, required {required}). "
+            "Upgrade with: pip install --upgrade cisco-aibom. "
+            f"Manifest: {manifest_url}"
+        )
+
+    def _validate_manifest_v2(
+        self, raw: dict[str, Any], manifest_url: str, *, label: str
+    ) -> KBManifestV2:
+        """Validate a schema-v2 manifest, checking ``min_cli_version`` first.
+
+        A newer manifest can carry fields this CLI does not know, which the strict
+        model rejects. Reading ``min_cli_version`` before strict validation turns
+        that into an upgrade message instead of a validation error.
+        """
+
+        declared = raw.get("min_cli_version")
+        if isinstance(declared, str):
+            try:
+                installed = Version(self._installed_cli_version)
+                required = Version(declared)
+            except InvalidVersion:
+                pass  # strict validation reports a malformed version
+            else:
+                if installed < required:
+                    raise self._newer_cli_required(installed, required, manifest_url)
+        try:
+            manifest = KBManifestV2.model_validate(raw)
+        except ValidationError as exc:
+            raise KBError(f"Invalid {label}: {exc}") from exc
+        self._require_supported_cli(manifest)
+        return manifest
 
     def _resolve_api_key(self, api_key: str | None) -> str:
         key = api_key or os.environ.get("CISCO_AI_DEFENSE_API_KEY")
@@ -422,12 +493,10 @@ class KBManager:
         manifest_url = self._selected_manifest_url(version=version, url=url)
         raw = self._get_manifest(manifest_url)
         if schema_major(raw.get("schema_version")) == SCHEMA_VERSION:
-            try:
-                manifest = KBManifestV2.model_validate(raw)
-            except ValidationError as exc:
-                raise KBError(f"Invalid schema-v2 manifest: {exc}") from exc
+            manifest = self._validate_manifest_v2(
+                raw, manifest_url, label="schema-v2 manifest"
+            )
             self._validate_manifest_v2_urls(manifest, manifest_url)
-            self._require_supported_cli(manifest)
             return self._download_v2(manifest, allow_unsigned=allow_unsigned)
 
         return self._download_legacy(raw, version=version)
@@ -585,7 +654,7 @@ class KBManager:
             destination.unlink(missing_ok=True)
             raise KBError(f"Failed to decompress KB artifact: {exc}") from exc
 
-    def _validate_duckdb(self, path: Path) -> None:
+    def _validate_duckdb(self, path: Path, *, label: str = "Downloaded KB") -> None:
         try:
             connection = duckdb.connect(str(path), read_only=True)
             try:
@@ -595,11 +664,9 @@ class KBManager:
             finally:
                 connection.close()
         except Exception as exc:
-            raise KBError(
-                f"Downloaded KB is not a readable DuckDB database: {exc}"
-            ) from exc
+            raise KBError(f"{label} is not a readable DuckDB database: {exc}") from exc
         if "component_catalog" not in tables:
-            raise KBError("Downloaded KB is missing component_catalog")
+            raise KBError(f"{label} is missing component_catalog")
 
     def _install_v2(
         self,
@@ -610,7 +677,11 @@ class KBManager:
         public_key_bytes: bytes,
         *,
         allow_unsigned: bool,
+        history: _HistoryPayload | None = None,
     ) -> Path:
+        declared_history = manifest.sdk_catalog_history
+        if (declared_history is None) != (history is None):
+            raise KBError("SDK catalog history does not match the manifest")
         expected = bytes.fromhex(manifest.duckdb.sha256)
         if digest != expected:
             raise KBError(
@@ -627,22 +698,54 @@ class KBManager:
                 raise KBError("Authoritative KB artifacts must be signed")
         else:
             self._verify_v2_signature(digest, signature_bytes, public_key_bytes)
+        if declared_history is not None and history is not None:
+            if history.digest != bytes.fromhex(declared_history.sha256):
+                raise KBError(
+                    "SHA-256 checksum mismatch for SDK catalog history "
+                    f"(expected {declared_history.sha256}, "
+                    f"got {history.digest.hex()})"
+                )
+            if manifest.signature.algorithm != "disabled":
+                self._verify_v2_signature(
+                    history.digest, history.signature_bytes, public_key_bytes
+                )
 
-        destination = self._kb_duckdb_path(manifest.kb_version)
+        version = manifest.kb_version
+        destination = self._kb_duckdb_path(version)
         db_part = destination.with_suffix(destination.suffix + ".part")
-        self._decompress_v2(compressed_part, db_part)
+        history_destination = self.history_duckdb_path(version)
+        history_part = history_destination.with_suffix(
+            history_destination.suffix + ".part"
+        )
         try:
+            self._decompress_v2(compressed_part, db_part)
             self._validate_duckdb(db_part)
+            if history is not None:
+                self._decompress_v2(history.compressed_part, history_part)
+                self._validate_duckdb(history_part, label="SDK catalog history")
             destination.parent.mkdir(parents=True, exist_ok=True)
-            compressed_dest = self._compressed_path(manifest.kb_version)
-            signature_dest = self._signature_path(manifest.kb_version)
-            public_key_dest = self._public_key_path(manifest.kb_version)
+            compressed_dest = self._compressed_path(version)
+            signature_dest = self._signature_path(version)
+            public_key_dest = self._public_key_path(version)
             compressed_part.replace(compressed_dest)
             signature_dest.write_bytes(signature_bytes)
             if public_key_bytes:
                 public_key_dest.write_bytes(public_key_bytes)
             else:
                 public_key_dest.unlink(missing_ok=True)
+            if history is not None:
+                history.compressed_part.replace(self._history_compressed_path(version))
+                self._history_signature_path(version).write_bytes(
+                    history.signature_bytes
+                )
+                history_part.replace(history_destination)
+            else:
+                for stale in (
+                    self._history_compressed_path(version),
+                    self._history_signature_path(version),
+                    history_destination,
+                ):
+                    stale.unlink(missing_ok=True)
             db_part.replace(destination)
             self._user_root().mkdir(parents=True, exist_ok=True)
             manifest_part = self._local_manifest_path().with_suffix(".json.part")
@@ -653,6 +756,7 @@ class KBManager:
             manifest_part.replace(self._local_manifest_path())
         except Exception:
             db_part.unlink(missing_ok=True)
+            history_part.unlink(missing_ok=True)
             raise
         return destination
 
@@ -666,6 +770,9 @@ class KBManager:
             ".gz.part"
         )
         compressed_part.parent.mkdir(parents=True, exist_ok=True)
+        history_part = self._history_compressed_path(manifest.kb_version).with_suffix(
+            ".gz.part"
+        )
         try:
             digest, _ = self._download_file(
                 manifest.duckdb.url,
@@ -674,6 +781,26 @@ class KBManager:
                 expected_size=manifest.duckdb.size_bytes,
                 label="compressed KB",
             )
+            history: _HistoryPayload | None = None
+            declared_history = manifest.sdk_catalog_history
+            if declared_history is not None:
+                history_digest, _ = self._download_file(
+                    declared_history.url,
+                    history_part,
+                    limit=MAX_COMPRESSED_BYTES,
+                    expected_size=declared_history.size_bytes,
+                    label="SDK catalog history",
+                )
+                history_signature = b""
+                if manifest.signature.algorithm != "disabled":
+                    history_signature = self._get_bytes(
+                        declared_history.signature_url,
+                        limit=MAX_SIGNATURE_BYTES,
+                        label="SDK catalog history signature",
+                    ).strip()
+                history = _HistoryPayload(
+                    history_part, history_digest, history_signature
+                )
             signature_bytes = b""
             public_key_bytes = b""
             if manifest.signature.algorithm != "disabled":
@@ -694,9 +821,11 @@ class KBManager:
                 signature_bytes,
                 public_key_bytes,
                 allow_unsigned=allow_unsigned,
+                history=history,
             )
         except Exception:
             compressed_part.unlink(missing_ok=True)
+            history_part.unlink(missing_ok=True)
             raise
 
     def install_prefetched(
@@ -706,26 +835,46 @@ class KBManager:
         artifact_path: Path | None = None,
         signature_path: Path | None = None,
         public_key_path: Path | None = None,
+        history_path: Path | None = None,
+        history_signature_path: Path | None = None,
         allow_unsigned: bool = False,
     ) -> Path:
-        """Install prefetched bytes through the production validation path."""
+        """Install prefetched bytes through the production validation path.
+
+        Objects default to the manifest's siblings under their published names,
+        including ``sdk_catalog_history.duckdb.gz`` and its ``.sig`` when the manifest
+        declares an SDK catalog history.
+        """
 
         try:
             raw = json.loads(manifest_path.read_text(encoding="utf-8"))
-            manifest = KBManifestV2.model_validate(raw)
-        except (OSError, json.JSONDecodeError, ValidationError) as exc:
+        except (OSError, json.JSONDecodeError) as exc:
             raise KBError(f"Invalid prefetched manifest: {exc}") from exc
+        if not isinstance(raw, dict):
+            raise KBError("Invalid prefetched manifest: root must be an object")
+        manifest = self._validate_manifest_v2(
+            raw, str(manifest_path), label="prefetched manifest"
+        )
         manifest_url = self._version_manifest_url(
             self._resolve_manifest_url(None),
             manifest.kb_version,
         )
         self._validate_manifest_v2_urls(manifest, manifest_url)
-        self._require_supported_cli(manifest)
         artifact = artifact_path or manifest_path.parent / "aibom_catalog.duckdb.gz"
         signature = (
             signature_path or manifest_path.parent / "aibom_catalog.duckdb.gz.sig"
         )
         public_key = public_key_path or manifest_path.parent / "cosign.pub"
+        history_artifact = history_path or manifest_path.parent / HISTORY_ARTIFACT
+        history_signature = history_signature_path or manifest_path.parent / (
+            HISTORY_ARTIFACT + ".sig"
+        )
+        compressed_part = self._compressed_path(manifest.kb_version).with_suffix(
+            ".gz.part"
+        )
+        history_part = self._history_compressed_path(manifest.kb_version).with_suffix(
+            ".gz.part"
+        )
         try:
             size = artifact.stat().st_size
             if size > MAX_COMPRESSED_BYTES:
@@ -746,12 +895,37 @@ class KBManager:
                 if manifest.signature.algorithm != "disabled"
                 else b""
             )
-            compressed_part = self._compressed_path(manifest.kb_version).with_suffix(
-                ".gz.part"
-            )
+            history: _HistoryPayload | None = None
+            declared_history = manifest.sdk_catalog_history
+            if declared_history is not None:
+                history_size = history_artifact.stat().st_size
+                if history_size > MAX_COMPRESSED_BYTES:
+                    raise KBError(
+                        "Prefetched SDK catalog history exceeds the compressed "
+                        "size limit"
+                    )
+                if history_size != declared_history.size_bytes:
+                    raise KBError(
+                        f"Prefetched SDK catalog history size {history_size} does "
+                        "not match manifest size_bytes "
+                        f"{declared_history.size_bytes}"
+                    )
+                history = _HistoryPayload(
+                    history_part,
+                    bytes.fromhex(self._compute_sha256(history_artifact)),
+                    (
+                        history_signature.read_bytes().strip()
+                        if manifest.signature.algorithm != "disabled"
+                        else b""
+                    ),
+                )
             compressed_part.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(artifact, compressed_part)
+            if history is not None:
+                shutil.copyfile(history_artifact, history_part)
         except OSError as exc:
+            compressed_part.unlink(missing_ok=True)
+            history_part.unlink(missing_ok=True)
             raise KBError(f"Failed to read prefetched KB objects: {exc}") from exc
         try:
             return self._install_v2(
@@ -761,21 +935,21 @@ class KBManager:
                 signature_bytes,
                 public_key_bytes,
                 allow_unsigned=allow_unsigned,
+                history=history,
             )
         except Exception:
             compressed_part.unlink(missing_ok=True)
+            history_part.unlink(missing_ok=True)
             raise
 
     def check(self) -> dict[str, Any]:
         manifest_url = self._selected_manifest_url(version=None, url=None)
         raw = self._get_manifest(manifest_url)
         if schema_major(raw.get("schema_version")) == SCHEMA_VERSION:
-            try:
-                manifest = KBManifestV2.model_validate(raw)
-            except ValidationError as exc:
-                raise KBError(f"Invalid schema-v2 manifest: {exc}") from exc
+            manifest = self._validate_manifest_v2(
+                raw, manifest_url, label="schema-v2 manifest"
+            )
             self._validate_manifest_v2_urls(manifest, manifest_url)
-            self._require_supported_cli(manifest)
             current_ver = ""
             local = self._local_manifest_path()
             if local.exists():
@@ -852,18 +1026,20 @@ class KBManager:
         if not db_path.exists():
             raise KBError(f"Local KB file missing at {db_path}")
 
+        history_path: Path | None = None
+        if manifest_schema == SCHEMA_VERSION and isinstance(
+            manifest.get("sdk_catalog_history"), dict
+        ):
+            history_path = self.history_duckdb_path(version)
+            if not history_path.exists():
+                raise KBError(f"Local SDK catalog history missing at {history_path}")
+
         stat = db_path.stat()
         sha256 = self._compute_sha256(db_path)
-        try:
-            con = duckdb.connect(str(db_path), read_only=True)
-            try:
-                row = con.execute("SELECT COUNT(*) FROM component_catalog").fetchone()
-                entity_count = int(row[0]) if row else 0
-            finally:
-                con.close()
-        except Exception as e:
-            LOGGER.error("Failed to query entity count: %s", e)
-            raise KBError(f"Failed to query KB database: {e}") from e
+        entity_count = self._entity_count(db_path)
+        history_entity_count = (
+            self._entity_count(history_path) if history_path is not None else 0
+        )
 
         last_modified = datetime.fromtimestamp(
             stat.st_mtime, tz=timezone.utc
@@ -876,6 +1052,9 @@ class KBManager:
             "entity_count": entity_count,
             "last_modified": last_modified,
         }
+        if history_path is not None:
+            info["history_path"] = str(history_path.resolve())
+            info["history_entity_count"] = history_entity_count
         if manifest_schema == SCHEMA_VERSION:
             info.update(
                 {
@@ -890,6 +1069,19 @@ class KBManager:
                 }
             )
         return info
+
+    @staticmethod
+    def _entity_count(db_path: Path) -> int:
+        try:
+            con = duckdb.connect(str(db_path), read_only=True)
+            try:
+                row = con.execute("SELECT COUNT(*) FROM component_catalog").fetchone()
+                return int(row[0]) if row else 0
+            finally:
+                con.close()
+        except Exception as e:
+            LOGGER.error("Failed to query entity count: %s", e)
+            raise KBError(f"Failed to query KB database: {e}") from e
 
     def output_metadata(self) -> dict[str, Any]:
         """Return stable KB/CLI identity without opening the DuckDB file."""
@@ -971,12 +1163,31 @@ class KBManager:
                     return False
                 if manifest.signature.algorithm == "disabled":
                     return False
+                public_key = self._public_key_path(manifest.kb_version).read_bytes()
                 self._verify_v2_signature(
                     digest,
                     self._signature_path(manifest.kb_version).read_bytes().strip(),
-                    self._public_key_path(manifest.kb_version).read_bytes(),
+                    public_key,
                 )
                 self._validate_duckdb(database)
+                history = manifest.sdk_catalog_history
+                if history is not None:
+                    version = manifest.kb_version
+                    history_compressed = self._history_compressed_path(version)
+                    history_database = self.history_duckdb_path(version)
+                    if not history_compressed.exists() or not history_database.exists():
+                        return False
+                    history_digest = bytes.fromhex(
+                        self._compute_sha256(history_compressed)
+                    )
+                    if history_digest != bytes.fromhex(history.sha256):
+                        return False
+                    self._verify_v2_signature(
+                        history_digest,
+                        self._history_signature_path(version).read_bytes().strip(),
+                        public_key,
+                    )
+                    self._validate_duckdb(history_database, label="SDK catalog history")
                 return True
             except (KBError, OSError, ValidationError, ValueError) as exc:
                 LOGGER.warning("verify: schema-v2 verification failed: %s", exc)

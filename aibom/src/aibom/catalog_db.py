@@ -9,19 +9,41 @@ read-only.  A last-segment token table enables O(S+K) hash-join lookups
 instead of the previous O(S*N) ``LIKE '%suffix'`` full-scan pattern.
 
 Precedence: DuckDB > custom.  Excluded IDs are filtered out.
+
+A schema-v2 knowledge base can carry several versions of an SDK
+(``component_catalog`` keyed by ``(id, sdk_version)``), and a large one moves
+the older versions to a separate ``sdk_catalog_history`` file. Lookups then
+match one version of every framework: the newest by default, or the version
+chosen with :meth:`CatalogDB.select_sdk_versions`.
 """
 
 from __future__ import annotations
 
 import logging
 from pathlib import Path
-from typing import Any, Dict, List, Sequence
+from typing import Any, Dict, List, Mapping, Sequence
 
 import duckdb
+
+from .sdk_version_resolver import canonical_package, sort_versions
 
 LOGGER = logging.getLogger(__name__)
 
 _CATALOG_COLS = "id, label, concept, framework, sig_name, type, catalog_label"
+
+# File-name suffix of the older-SDK-version catalog installed next to a KB
+# (``kb-<version>.duckdb`` -> ``kb-<version>.history.duckdb``).
+HISTORY_SUFFIX = ".history.duckdb"
+
+
+def history_path_for(db_path: Path) -> Path | None:
+    """Return the installed SDK catalog history next to *db_path*, if any."""
+
+    path = Path(db_path)
+    if path.name.endswith(HISTORY_SUFFIX) or path.suffix != ".duckdb":
+        return None
+    candidate = path.with_name(path.name[: -len(".duckdb")] + HISTORY_SUFFIX)
+    return candidate if candidate.is_file() else None
 
 
 def is_excluded(name: str, patterns: List[str]) -> bool:
@@ -41,38 +63,115 @@ class CatalogDB:
     index) can be created without modifying the catalog file.
     """
 
-    def __init__(self, db_path: Path) -> None:
+    def __init__(self, db_path: Path, *, history_path: Path | None = None) -> None:
         self._db_path = Path(db_path)
         if not self._db_path.exists():
             raise FileNotFoundError(f"DuckDB catalog not found at {self._db_path}")
 
+        self._custom_index: Dict[str, Dict[str, Any]] = {}
+        self._excludes: List[str] = []
+        self._token_table: str | None = None
+
+        self._history_attached = False
+        self._selection: Dict[str, str] = {}
         self._connection = duckdb.connect()
+        try:
+            self._open(history_path)
+        except BaseException:
+            self._connection.close()
+            self._connection = None
+            raise
+
+    def _open(self, history_path: Path | None) -> None:
         safe_path = str(self._db_path).replace("'", "''")
         self._connection.execute(f"ATTACH '{safe_path}' AS kb (READ_ONLY)")
 
-        self._connection.execute(
-            f"CREATE VIEW component_catalog AS SELECT * FROM kb.component_catalog"
-        )
+        kb_cols = {
+            r[0]
+            for r in self._connection.execute(
+                "SELECT column_name FROM information_schema.columns "
+                "WHERE table_catalog = 'kb' AND table_name = 'component_catalog'"
+            ).fetchall()
+        }
+        # A schema-v2 KB keys component_catalog by (id, sdk_version); lookups
+        # then go through a view of one selected version per framework.
+        self._versioned = "sdk_version" in kb_cols
+
+        if self._versioned:
+            source = "SELECT * FROM kb.component_catalog"
+            if history_path is not None:
+                self._attach_history(Path(history_path))
+                source += " UNION ALL BY NAME SELECT * FROM hist.component_catalog"
+            self._connection.execute(f"CREATE VIEW _all_components AS {source}")
+            self._connection.execute(
+                "CREATE TABLE _sdk_selection "
+                "(framework VARCHAR, sdk_version VARCHAR NOT NULL)"
+            )
+            self._connection.execute(
+                "CREATE VIEW component_catalog AS "
+                "SELECT c.* FROM _all_components c JOIN _sdk_selection s "
+                "ON c.framework IS NOT DISTINCT FROM s.framework "
+                "AND c.sdk_version = s.sdk_version"
+            )
+            self._write_selection(self._default_selection())
+        else:
+            if history_path is not None:
+                LOGGER.warning(
+                    "Ignoring SDK catalog history %s: the KB has no SDK versions",
+                    history_path,
+                )
+            self._connection.execute(
+                "CREATE VIEW component_catalog AS SELECT * FROM kb.component_catalog"
+            )
 
         # ``catalog_label`` is present in the legacy schema but omitted from the
         # kb-v2 schema. Project the real column when present, otherwise ``NULL``
         # so suffix lookups work against both schemas.
-        kb_cols = {
-            r[1]
-            for r in self._connection.execute(
-                "PRAGMA table_info('component_catalog')"
-            ).fetchall()
-        }
         catalog_label_expr = (
             "catalog_label" if "catalog_label" in kb_cols else "NULL AS catalog_label"
         )
         self._catalog_cols = (
             f"id, label, concept, framework, sig_name, type, {catalog_label_expr}"
         )
+        if self._versioned:
+            self._catalog_cols += ", sdk_version"
 
-        self._custom_index: Dict[str, Dict[str, Any]] = {}
-        self._excludes: List[str] = []
-        self._token_table: str | None = None
+    def _attach_history(self, history_path: Path) -> None:
+        if not history_path.is_file():
+            raise FileNotFoundError(f"SDK catalog history not found at {history_path}")
+        safe_path = str(history_path).replace("'", "''")
+        self._connection.execute(f"ATTACH '{safe_path}' AS hist (READ_ONLY)")
+        self._history_attached = True
+        hist_cols = {
+            r[0]
+            for r in self._connection.execute(
+                "SELECT column_name FROM information_schema.columns "
+                "WHERE table_catalog = 'hist' AND table_name = 'component_catalog'"
+            ).fetchall()
+        }
+        if "sdk_version" not in hist_cols:
+            raise ValueError(
+                f"SDK catalog history {history_path} has no versioned "
+                "component_catalog table"
+            )
+
+    def _default_selection(self) -> Dict[str, str]:
+        return {
+            framework: versions[-1]
+            for framework, versions in self.available_sdk_versions().items()
+        }
+
+    def _write_selection(self, selection: Mapping[str, str]) -> None:
+        self._connection.execute("DELETE FROM _sdk_selection")
+        if selection:
+            self._connection.executemany(
+                "INSERT INTO _sdk_selection VALUES (?, ?)",
+                sorted(selection.items(), key=lambda item: str(item[0])),
+            )
+        self._selection = dict(selection)
+        if self._token_table is not None:
+            self._connection.execute(f"DROP TABLE IF EXISTS {self._token_table}")
+            self._token_table = None
 
     def __enter__(self) -> "CatalogDB":
         return self
@@ -83,10 +182,12 @@ class CatalogDB:
     def close(self) -> None:
         """Close the DuckDB connection (idempotent)."""
         if self._connection is not None:
-            try:
-                self._connection.execute("DETACH kb")
-            except Exception:  # noqa: BLE001
-                pass
+            aliases = ["hist", "kb"] if self._history_attached else ["kb"]
+            for alias in aliases:
+                try:
+                    self._connection.execute(f"DETACH {alias}")
+                except Exception:  # noqa: BLE001
+                    pass
             self._connection.close()
             self._connection = None
 
@@ -111,6 +212,18 @@ class CatalogDB:
 
         label_filter_sql = self._ignore_stale_parameter_sql("cc")
         build_filter_sql = self._ignore_stale_parameter_sql()
+
+        if self._versioned:
+            # A pre-built last-segment table holds every version; build the
+            # index from the selected versions instead.
+            self._connection.execute(
+                "CREATE TEMP TABLE _last_seg AS "
+                "SELECT DISTINCT id, split_part(id, '.', -1) AS last_seg "
+                "FROM component_catalog "
+                f"WHERE {build_filter_sql}"
+            )
+            self._token_table = "_last_seg"
+            return self._token_table
 
         try:
             self._connection.execute(
@@ -156,6 +269,83 @@ class CatalogDB:
     # ------------------------------------------------------------------
     # Public API
     # ------------------------------------------------------------------
+
+    @property
+    def versioned(self) -> bool:
+        """True when the KB carries SDK versions (schema v2)."""
+
+        return self._versioned
+
+    def available_sdk_versions(self) -> Dict[str, List[str]]:
+        """Return every framework's catalog versions, oldest first.
+
+        Includes the attached SDK catalog history. Empty for a KB without SDK
+        versions.
+        """
+        if not self._versioned:
+            return {}
+        rows = self._connection.execute(
+            "SELECT DISTINCT framework, sdk_version FROM _all_components"
+        ).fetchall()
+        versions: Dict[str, set[str]] = {}
+        for framework, sdk_version in rows:
+            versions.setdefault(framework, set()).add(str(sdk_version))
+        return {
+            framework: sort_versions(values)
+            for framework, values in sorted(
+                versions.items(), key=lambda item: str(item[0])
+            )
+        }
+
+    def selected_sdk_versions(self) -> Dict[str, str]:
+        """Return the catalog version lookups currently match, per framework."""
+
+        return dict(self._selection)
+
+    def select_sdk_versions(self, selection: Mapping[str, str]) -> None:
+        """Match the given frameworks against the given catalog versions.
+
+        Frameworks not in *selection* keep their newest version. Raises
+        ``ValueError`` for a framework or version the KB does not carry.
+        """
+        if not self._versioned:
+            if selection:
+                raise ValueError("The knowledge base has no SDK versions")
+            return
+        available = self.available_sdk_versions()
+        chosen = {framework: versions[-1] for framework, versions in available.items()}
+        for framework, version in selection.items():
+            if version not in available.get(framework, ()):
+                raise ValueError(
+                    f"The knowledge base has no {framework} {version} catalog"
+                )
+            chosen[framework] = version
+        self._write_selection(chosen)
+
+    def sdk_package_frameworks(self) -> Dict[str, set[str]]:
+        """Map each normalized PyPI package name to the frameworks it ships.
+
+        Read from ``sdk_catalog`` (and the attached history) when present.
+        """
+        if not self._versioned:
+            return {}
+        sources = ["kb"] + (["hist"] if self._history_attached else [])
+        mapping: Dict[str, set[str]] = {}
+        for alias in sources:
+            try:
+                rows = self._connection.execute(
+                    f"SELECT DISTINCT package_name, framework FROM {alias}.sdk_catalog "
+                    "WHERE lower(ecosystem) = 'pypi' AND package_name IS NOT NULL "
+                    "AND framework IS NOT NULL"
+                ).fetchall()
+            except duckdb.Error:
+                LOGGER.debug("sdk_catalog not readable in %s", alias, exc_info=True)
+                continue
+            for package_name, framework in rows:
+                mapping.setdefault(canonical_package(str(package_name)), set()).add(
+                    str(framework)
+                )
+        return mapping
 
     def add_custom_entries(self, entries: List[Dict[str, Any]]) -> None:
         """Merge user-provided custom catalog entries.
@@ -277,7 +467,7 @@ class CatalogDB:
 
         if full_paths:
             rows = self._connection.execute(
-                "SELECT id FROM kb.component_catalog "
+                "SELECT id FROM component_catalog "
                 "WHERE id IN (SELECT UNNEST(?)) "
                 f"AND {label_filter}",
                 [full_paths],
@@ -296,7 +486,7 @@ class CatalogDB:
         if matched_ids:
             id_list = list(matched_ids)
             cursor = self._connection.execute(
-                f"SELECT {self._catalog_cols} FROM kb.component_catalog "
+                f"SELECT {self._catalog_cols} FROM component_catalog "
                 "WHERE id IN (SELECT UNNEST(?)) "
                 f"AND {label_filter} "
                 "ORDER BY id",

@@ -100,9 +100,38 @@ the distinction between sanitized telemetry and raw full-trajectory diagnostics.
 | `--component-summary` / `--no-component-summary` | When `--output-format=json`, include a flat `component_summary` key in the report listing each non-test component as `{component_type, name, file_path, line_number}`, grouped by source and sorted by `(component_type, name)`. Intended for quick human review and demos; the full structured output is unchanged. Off by default. |
 | `--no-network` | Disable anonymous package-liveness freshness requests while retaining local snapshot fields. Also available as `AIBOM_NO_NETWORK`. |
 | `--liveness-only-snapshot` | Use only package-liveness fields frozen into the selected knowledge base. Also available as `AIBOM_LIVENESS_ONLY_SNAPSHOT`. |
+| `--sdk-version-pin PACKAGE=VERSION` | Match an SDK against this catalog version of a multi-version knowledge base, overriding the version detected from dependency files. Repeatable. `PACKAGE==VERSION` is accepted too. |
 
 See [Package liveness freshness](package-freshness.md) for the snapshot,
 privacy, retry, and output-field contract.
+
+### SDK versions
+
+A schema-v2 knowledge base can carry several versions of an SDK. A scan matches
+each SDK against one catalog version:
+
+1. The version the project requests: a `--sdk-version-pin`, else an exact version
+   from `poetry.lock` or `uv.lock`, else a `==` pin in `requirements.txt`
+   (including `-r` includes), else a `==` pin in `pyproject.toml`
+   (`[project]` dependencies, optional dependencies, dependency groups, or Poetry
+   dependency tables). Version ranges and wildcards do not select a version.
+2. When the knowledge base does not carry the requested version, the nearest
+   earlier version it does carry (or its oldest version when every catalog
+   version is newer). A warning on stderr names the knowledge base, the
+   requested version, and the version used instead.
+3. When the project requests no exact version, the newest catalog version.
+
+Components matched through the knowledge base record:
+
+| Field | Meaning |
+|-------|---------|
+| `sdk_version` | The SDK version the project requests. Absent when it requests none. |
+| `metadata.sdk_version_source` | Where `sdk_version` came from: `pin`, `lockfile` (lock files and pinned `requirements.txt`), `pyproject`, or `fallback` when the knowledge base did not carry that version. |
+| `metadata.kb_sdk_version` | The catalog version the component was matched against. |
+
+CycloneDX output carries the same values as the `cisco-aibom:sdk_version`,
+`cisco-aibom:sdk_version_source`, and `cisco-aibom:kb_sdk_version` properties.
+A knowledge base without SDK versions is matched as before.
 
 ### Examples
 
@@ -296,8 +325,20 @@ cisco-aibom kb download [OPTIONS]
 Schema-v2 downloads validate the strict manifest before fetching the database,
 enforce `min_cli_version`, bound redirects and object sizes, verify the compressed
 SHA-256 and detached ECDSA P-256 signature, and only then atomically replace the
-active cache. A failed upgrade leaves the last-known-good KB active. The default
-pointer is
+active cache. A failed upgrade leaves the last-known-good KB active.
+`min_cli_version` is read before the strict manifest check, so a manifest that
+needs a newer CLI reports the required version and the upgrade command rather
+than a validation error.
+
+A large knowledge base publishes its older SDK versions as a second signed object,
+named by the manifest's `sdk_catalog_history` (`url`, `size_bytes`, `sha256`,
+`signature_url`). The CLI downloads it from the same version prefix, verifies its
+SHA-256 and signature with the same public key, and installs it next to the KB as
+`kb-<version>.history.duckdb`; scans of `kb-<version>.duckdb` then include those
+versions. With `--prefetched-manifest`, the object is read from the sibling
+`sdk_catalog_history.duckdb.gz` and `sdk_catalog_history.duckdb.gz.sig` files.
+
+The default pointer is
 `https://cisco-ai-defense-public.s3.us-west-2.amazonaws.com/aibom/kb/manifest.json`;
 CLI 1.x release artifacts and their frozen schema-v1 manifest are unaffected.
 
@@ -330,12 +371,15 @@ cisco-aibom kb info
 ```
 
 For a schema-v2 manifest, this offline command also displays
-`schema_version`, `vocabulary_version`, and the 20-concept vocabulary. See
+`schema_version`, `vocabulary_version`, and the 20-concept vocabulary, plus
+`history_path` and `history_entity_count` when an SDK catalog history is
+installed. See
 [Schema-v2 concept vocabulary](concept-vocabulary.md).
 
 ### `kb verify`
 
-Verify the compressed SHA-256, detached signature, and installed DuckDB.
+Verify the compressed SHA-256, detached signature, and installed DuckDB, and the
+same for the SDK catalog history when the manifest declares one.
 
 ```bash
 cisco-aibom kb verify

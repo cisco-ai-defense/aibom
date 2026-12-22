@@ -99,6 +99,12 @@ def _optional_aibom_properties(comp: AIComponent, include_type: bool) -> list[Pr
         props.append(_prop("cisco-aibom:dataset_source", comp.dataset_source))
     if comp.skill_format:
         props.append(_prop("cisco-aibom:skill_format", comp.skill_format))
+    if comp.sdk_version:
+        props.append(_prop("cisco-aibom:sdk_version", comp.sdk_version))
+    for key in ("sdk_version_source", "kb_sdk_version"):
+        value = comp.metadata.get(key)
+        if value:
+            props.append(_prop(f"cisco-aibom:{key}", str(value)))
     if comp.metadata.get("uncatalogued_ai_symbol"):
         props.append(_prop("cisco-aibom:uncatalogued_ai_symbol", "true"))
         for key in ("ecosystem", "package_name", "uncatalogued_symbol"):

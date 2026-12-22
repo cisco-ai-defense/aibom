@@ -66,6 +66,7 @@ from .llm_factory import ensure_llm_runtime_available
 from .models.enums import Severity as SeverityEnum
 from .report_sender import post_report_with_retries
 from .reporters import get_reporter, reporter_registry
+from .sdk_version_resolver import parse_pins
 from .scanners.container_extractor import (
     VALID_TIERS,
     extract_source_from_image,
@@ -329,6 +330,7 @@ def _scan_cache_settings(
     container_tier: str,
     custom_catalog: Optional[Path],
     atr_enrichment: bool,
+    sdk_version_pins: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Any]:
     """Build a stable settings payload for persistent scan-cache keys."""
     safe_llm = None
@@ -341,7 +343,7 @@ def _scan_cache_settings(
             "reasoning": llm_config.get("reasoning"),
             "init_kwargs": llm_config.get("init_kwargs"),
         }
-    return {
+    settings: Dict[str, Any] = {
         "strict": strict,
         "min_severity": min_severity.value,
         "llm_config": safe_llm,
@@ -362,6 +364,12 @@ def _scan_cache_settings(
         # a cached enriched run leaks security_enrichment into default output.
         "atr_enrichment": atr_enrichment,
     }
+    if sdk_version_pins:
+        # SDK version pins choose which catalog version components match, so a
+        # pinned run must not be served a cached unpinned result. Unpinned runs
+        # keep their existing cache keys.
+        settings["sdk_version_pins"] = dict(sorted(sdk_version_pins.items()))
+    return settings
 
 
 def _require_supported_cache_type(cache_type: str) -> None:
@@ -1660,6 +1668,16 @@ def analyze(
             "do not request newer anonymous deltas."
         ),
     ),
+    sdk_version_pin: Optional[List[str]] = typer.Option(
+        None,
+        "--sdk-version-pin",
+        metavar="PACKAGE=VERSION",
+        help=(
+            "Match an SDK against this version of a multi-version knowledge base, "
+            "overriding the version detected from lock and dependency files. "
+            "Repeatable, e.g. --sdk-version-pin langchain-core=0.3.25."
+        ),
+    ),
     container_tier: str = typer.Option(
         "auto",
         "--container-extraction-tier",
@@ -1856,6 +1874,15 @@ def analyze(
         )
         raise typer.Exit(code=1)
 
+    try:
+        sdk_version_pins = parse_pins(sdk_version_pin or [])
+    except ValueError as exc:
+        console.print(
+            f"[bold red]Error:[/] --sdk-version-pin: {escape(str(exc))}",
+            highlight=False,
+        )
+        raise typer.Exit(code=1) from exc
+
     parsed_init_kwargs: Optional[Dict[str, Any]] = None
     if llm_init_kwargs is not None:
         try:
@@ -2035,6 +2062,7 @@ def analyze(
         container_tier=container_tier,
         custom_catalog=custom_catalog,
         atr_enrichment=atr_enrichment,
+        sdk_version_pins=sdk_version_pins,
     )
     agentic_cache_dir = resolve_cache_type_dir("agentic", cache_root)
 
@@ -2248,11 +2276,13 @@ def analyze(
             # cannot distinguish an enriched result from a default one. Rather than
             # widen its key, skip it entirely when ATR enrichment is on: enriched
             # runs never read a default entry (no suppressed tags) and never store an
-            # enriched entry (no leak into default-off output).
+            # enriched entry (no leak into default-off output). SDK version pins
+            # change which catalog version components match, so they skip it too.
             if (
                 skip_unchanged
                 and not is_container
                 and not atr_enrichment
+                and not sdk_version_pins
                 and (path_to_analyze / ".git").exists()
             ):
                 from .incremental import OrgCache
@@ -2325,6 +2355,7 @@ def analyze(
                 output_format=output_format,
                 output_file=str(output_file) if output_file else None,
                 llm_config=llm_config,
+                sdk_version_pins=sdk_version_pins,
                 fail_on=fail_on_severity,
                 min_severity=severity_filter,
                 strict=strict,
@@ -2406,6 +2437,7 @@ def analyze(
                 skip_unchanged
                 and not is_container
                 and not atr_enrichment
+                and not sdk_version_pins
                 and (path_to_analyze / ".git").exists()
             ):
                 from .incremental import OrgCache
