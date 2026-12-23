@@ -149,24 +149,11 @@ def test_schema_v1_manifest_remains_supported(
     assert db_loader.ensure_local_database(console=None) == db_path.resolve()
 
 
-def test_default_manifest_path_prefers_packaged_over_cwd(monkeypatch):
-    with tempfile.TemporaryDirectory() as tmpdir:
-        root = Path(tmpdir)
-        cwd = root / "cwd"
-        cwd.mkdir()
-        (cwd / "manifest.json").write_text('{"duckdb_sha256":"from-cwd"}', encoding="utf-8")
+def test_manifest_lookup_ignores_cwd(monkeypatch, tmp_path):
+    (tmp_path / "manifest.json").write_text(
+        '{"duckdb_sha256":"from-cwd"}', encoding="utf-8"
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("AIBOM_MANIFEST_PATH", raising=False)
 
-        package_root = root / "site-packages" / "aibom"
-        package_root.mkdir(parents=True)
-        packaged_manifest = package_root / "manifest.json"
-        packaged_manifest.write_text(
-            '{"duckdb_sha256":"from-package"}', encoding="utf-8"
-        )
-
-        monkeypatch.chdir(cwd)
-        monkeypatch.setattr(
-            db_loader.importlib_resources, "files", lambda _: package_root
-        )
-
-        resolved = db_loader._default_manifest_path()
-        assert resolved == packaged_manifest
+    assert db_loader._load_manifest() == (None, None)

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "cisco-aibom"
-version = "1.0.9"
+version = "2.0.0"
 description = "A tool to generate an AI BOM from source code."
 readme = "README.md"
 requires-python = ">=3.11.4,<3.14"
@@ -29,6 +29,7 @@ dependencies = [
     "rich>=13.9.0",
     "platformdirs>=4.0.0",
     "cryptography>=45.0.0",
+    "filelock>=3.20.3",
     "pyyaml>=6.0",
     "pathspec>=0.12.0",
     "cyclonedx-python-lib>=9.0.0",
@@ -141,9 +142,6 @@ markers = [
 [tool.setuptools.packages.find]
 where = ["src"]
 include = ["aibom*"]
-
-[tool.setuptools.package-data]
-aibom = ["manifest.json"]
 
 # Code formatting and linting configuration
 [tool.black]

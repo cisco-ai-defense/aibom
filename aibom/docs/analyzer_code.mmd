@@ -13,10 +13,10 @@ sequenceDiagram
     participant Reporter as `report` Subcommand
 
     User->>CLI: cisco-aibom analyze [sources...] [--images-file list.json]\n--output-format json|plaintext|api --output-file report.json
-    CLI->>Env: load .env (AIBOM_ENV_FILE) + manifest.json
-    Env-->>CLI: config (db path/sha, optional post_url from env)
-    CLI->>KB: ensure_local_database()
-    KB-->>CLI: CatalogDB(db_path)
+    CLI->>Env: load .env (AIBOM_ENV_FILE)
+    Env-->>CLI: environment configuration
+    CLI->>KB: resolve_scan_catalog()
+    KB-->>CLI: Installed catalog or explicit override
     loop for each source
         CLI->>Source: detect local path vs Docker image
         alt container image

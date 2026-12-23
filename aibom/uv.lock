@@ -515,7 +515,7 @@ wheels = [
 
 [[package]]
 name = "cisco-aibom"
-version = "1.0.9"
+version = "2.0.0"
 source = { editable = "." }
 dependencies = [
     { name = "aiofiles" },
@@ -523,6 +523,7 @@ dependencies = [
     { name = "cyclonedx-python-lib" },
     { name = "duckdb" },
     { name = "fastapi" },
+    { name = "filelock" },
     { name = "httpx" },
     { name = "jinja2" },
     { name = "libcst" },
@@ -649,6 +650,7 @@ requires-dist = [
     { name = "detect-secrets", marker = "extra == 'analysis'", specifier = ">=1.5.0" },
     { name = "duckdb", specifier = ">=1.0.0" },
     { name = "fastapi", specifier = ">=0.139.2" },
+    { name = "filelock", specifier = ">=3.20.3" },
     { name = "galileo", marker = "extra == 'observability'", specifier = "==2.4.0" },
     { name = "galileo", marker = "extra == 'test'", specifier = "==2.4.0" },
     { name = "galileo-core", marker = "extra == 'observability'", specifier = "==4.4.0" },

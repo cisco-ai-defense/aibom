@@ -21,8 +21,7 @@ import json
 from datetime import datetime, timezone
 from typing import IO, Any
 
-from ..kb.coverage import build_coverage_gaps
-from ..kb.manager import KBManager
+from ..kb.coverage import build_coverage_gaps, report_kb_identity
 from ..models import AIComponent, AIComponentType, ScanResult
 from .base import BaseReporter
 
@@ -151,7 +150,7 @@ class SpdxReporter(BaseReporter):
         dt = datetime.now(timezone.utc).replace(microsecond=0)
         created = dt.isoformat().replace("+00:00", "Z")
         components = result.all_components
-        identity = KBManager().output_metadata()
+        identity = report_kb_identity(result)
         coverage_gaps = build_coverage_gaps(result)
         identity["uncatalogued_ai_symbol_count"] = (
             coverage_gaps.get("uncatalogued_ai_symbol_count", 0) if coverage_gaps else 0

@@ -440,6 +440,8 @@ Place `.aibom.yaml` in your project root (auto-discovered) or pass `--custom-cat
 
 Supported keys: `components`, `base_classes`, `excludes`, `relationship_hints`, `custom_relationships`. See the full reference in [aibom/examples/.aibom.yaml](https://github.com/cisco-ai-defense/aibom/blob/main/aibom/examples/.aibom.yaml).
 
+To use your own DuckDB file as the scan's knowledge base, follow the [custom DuckDB catalog setup](docs/CLI_REFERENCE.md#use-a-custom-duckdb-catalog).
+
 ### Inline annotations
 
 Tag classes and functions directly in source code:
@@ -480,10 +482,20 @@ cisco-aibom analyze ./my-app -o json -O report.json \
 
 ## Knowledge Base
 
-The analyzer uses a versioned DuckDB catalog of AI framework symbols.
+The analyzer uses a local, versioned DuckDB catalog of AI framework symbols.
+In CLI 2.0, an online `analyze` installs the latest signed catalog if none is
+installed. Without a pin, later scans recheck the S3 manifest after 24 hours
+have elapsed since the last successful check and download the catalog only
+if it changed. If that refresh fails, the scan keeps using the existing
+catalog when available.
+
+Use `kb pin` to select an exact catalog. An online `analyze` installs it if
+it isn't active and reuses it locally otherwise. If the pinned download
+fails, the scan fails instead of using a different catalog. With
+`--no-network`, install the pinned catalog before scanning.
 
 ```bash
-# Download the latest KB
+# Download and verify the current KB explicitly (no URL override needed)
 cisco-aibom kb download
 
 # Check for updates
@@ -501,7 +513,8 @@ For the schema-v2 concept contract and its compatibility policy, see
 Package snapshot and anonymous delta behavior is documented in
 [Package liveness freshness](docs/package-freshness.md).
 
-Manual download from GitHub Releases (replace `<VERSION>` with the desired KB version, e.g. the latest tag from [Releases](https://github.com/cisco-ai-defense/aibom/releases)):
+**CLI 1.x only:** Manual download from GitHub Releases (replace `<VERSION>`
+with the matching CLI 1.x tag from [Releases](https://github.com/cisco-ai-defense/aibom/releases)):
 
 ```bash
 VERSION="<VERSION>"
@@ -532,7 +545,7 @@ All CLI options with an `envvar` binding can be set via environment variables or
 | `AI_DEFENSE_API_KEY` | `--ai-defense-api-key` | Cisco AI Defense tenant API key (sent as `x-cisco-ai-defense-tenant-api-key`). |
 | `CISCO_AI_DEFENSE_API_KEY` | `--api-key` (kb commands) | Cisco AI Defense tenant API key for `kb request`, `kb request-status`, and `kb list-requests`. |
 | `CISCO_AI_DEFENSE_API_BASE` | `--api-base` (kb commands) | Regional Cisco AI Defense API host for `kb request*` commands (e.g. `https://api.security.cisco.com`, `https://api.eu.security.cisco.com`). No default. |
-| `CISCO_AIBOM_MANIFEST_URL` | `--url` (`kb download`) | KB manifest URL for `kb download` / `kb check`. No default. |
+| `CISCO_AIBOM_MANIFEST_URL` | `--url` (`kb download`) | Override the public regional S3 schema-v2 manifest URL for KB discovery. |
 | `AIBOM_GITHUB_ORG` | `--github-org` | GitHub org for repo discovery. |
 | `AIBOM_GITLAB_GROUP` | `--gitlab-group` | GitLab group for repo discovery. |
 | `AIBOM_BITBUCKET_PROJECT` | `--bitbucket-project` | Bitbucket project for repo discovery. |
@@ -540,7 +553,7 @@ All CLI options with an `envvar` binding can be set via environment variables or
 | `AIBOM_DB_PATH` | — | Override path to the DuckDB catalog file. |
 | `AIBOM_DB_SHA256` | — | Expected SHA-256 checksum for the catalog. |
 | `AIBOM_MANIFEST_PATH` | — | Override path to `manifest.json`. |
-| `AIBOM_NO_NETWORK` | `--no-network` | Disable package-liveness freshness requests while retaining snapshot fields. |
+| `AIBOM_NO_NETWORK` | `--no-network` | Disable S3 catalog refreshes and package-liveness requests while retaining local snapshot fields. |
 | `AIBOM_LIVENESS_ONLY_SNAPSHOT` | `--liveness-only-snapshot` | Use only package-liveness fields frozen into the selected knowledge base. |
 | `CISCO_AIBOM_FRESHNESS_URL` | — | Optional package-freshness endpoint override. No default. |
 | `AIBOM_ENV_FILE` | — | Path to a custom `.env` file. |
@@ -600,7 +613,7 @@ uv run pytest tests -v
 
 ## Troubleshooting
 
-- **DuckDB catalog errors:** Run `cisco-aibom kb download` to fetch the latest catalog, or set `AIBOM_DB_PATH` to point at an existing file. Use `cisco-aibom kb verify` to check integrity.
+- **DuckDB catalog errors:** Run `cisco-aibom kb download` to fetch the latest catalog and `cisco-aibom kb verify` to check it. For a local file, configure its path and checksum using the [custom DuckDB catalog setup](docs/CLI_REFERENCE.md#use-a-custom-duckdb-catalog).
 - **Container extraction fails:** Ensure Docker or an alternative runtime is installed and running. Use `--container-extraction-tier` to force a specific tool. See [docs/CONTAINER_SCANNING.md](https://github.com/cisco-ai-defense/aibom/blob/main/docs/CONTAINER_SCANNING.md).
 - **Missing `--llm-model`:** The LLM agent is required. Install the agentic extra (`uv tool install "cisco-aibom[agentic,llm-openai]"`) and supply `--llm-model` or set `AIBOM_LLM_MODEL`. See [docs/AGENTIC_MODE.md](https://github.com/cisco-ai-defense/aibom/blob/main/docs/AGENTIC_MODE.md).
 - **LLM provider errors / missing provider package:** Each provider needs its integration extra (`llm-openai`, `llm-aws`, `llm-anthropic`, `llm-google`). If it is missing, the CLI fails fast with the exact `uv tool install "cisco-aibom[agentic,llm-…]"` command to run — including when the model is given by bare name (e.g. `--llm-model gpt-4o`). For Azure OpenAI, `--llm-api-version` is required.
