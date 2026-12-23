@@ -361,12 +361,48 @@ class KBManager:
                 f"Invalid CLI version in distribution contract: {exc}"
             ) from exc
         if installed < required:
-            raise KBError(
-                "This KB requires a newer CLI "
-                f"(installed {installed}, required {required}). "
-                "Upgrade with: pip install --upgrade cisco-aibom. "
-                f"Manifest: {manifest.duckdb.url.rsplit('/', 1)[0]}/manifest.json"
+            raise self._newer_cli_required(
+                installed,
+                required,
+                f"{manifest.duckdb.url.rsplit('/', 1)[0]}/manifest.json",
             )
+
+    def _newer_cli_required(
+        self, installed: Version, required: Version, manifest_url: str
+    ) -> KBError:
+        return KBError(
+            "This KB requires a newer CLI "
+            f"(installed {installed}, required {required}). "
+            "Upgrade with: pip install --upgrade cisco-aibom. "
+            f"Manifest: {manifest_url}"
+        )
+
+    def _validate_manifest_v2(
+        self, raw: dict[str, Any], manifest_url: str, *, label: str
+    ) -> KBManifestV2:
+        """Validate a schema-v2 manifest, checking ``min_cli_version`` first.
+
+        A newer manifest can carry fields this CLI does not know, which the strict
+        model rejects. Reading ``min_cli_version`` before strict validation turns
+        that into an upgrade message instead of a validation error.
+        """
+
+        declared = raw.get("min_cli_version")
+        if isinstance(declared, str):
+            try:
+                installed = Version(self._installed_cli_version)
+                required = Version(declared)
+            except InvalidVersion:
+                pass  # strict validation reports a malformed version
+            else:
+                if installed < required:
+                    raise self._newer_cli_required(installed, required, manifest_url)
+        try:
+            manifest = KBManifestV2.model_validate(raw)
+        except ValidationError as exc:
+            raise KBError(f"Invalid {label}: {exc}") from exc
+        self._require_supported_cli(manifest)
+        return manifest
 
     def _resolve_api_key(self, api_key: str | None) -> str:
         key = api_key or os.environ.get("CISCO_AI_DEFENSE_API_KEY")
@@ -422,12 +458,10 @@ class KBManager:
         manifest_url = self._selected_manifest_url(version=version, url=url)
         raw = self._get_manifest(manifest_url)
         if schema_major(raw.get("schema_version")) == SCHEMA_VERSION:
-            try:
-                manifest = KBManifestV2.model_validate(raw)
-            except ValidationError as exc:
-                raise KBError(f"Invalid schema-v2 manifest: {exc}") from exc
+            manifest = self._validate_manifest_v2(
+                raw, manifest_url, label="schema-v2 manifest"
+            )
             self._validate_manifest_v2_urls(manifest, manifest_url)
-            self._require_supported_cli(manifest)
             return self._download_v2(manifest, allow_unsigned=allow_unsigned)
 
         return self._download_legacy(raw, version=version)
@@ -712,15 +746,18 @@ class KBManager:
 
         try:
             raw = json.loads(manifest_path.read_text(encoding="utf-8"))
-            manifest = KBManifestV2.model_validate(raw)
-        except (OSError, json.JSONDecodeError, ValidationError) as exc:
+        except (OSError, json.JSONDecodeError) as exc:
             raise KBError(f"Invalid prefetched manifest: {exc}") from exc
+        if not isinstance(raw, dict):
+            raise KBError("Invalid prefetched manifest: root must be an object")
+        manifest = self._validate_manifest_v2(
+            raw, str(manifest_path), label="prefetched manifest"
+        )
         manifest_url = self._version_manifest_url(
             self._resolve_manifest_url(None),
             manifest.kb_version,
         )
         self._validate_manifest_v2_urls(manifest, manifest_url)
-        self._require_supported_cli(manifest)
         artifact = artifact_path or manifest_path.parent / "aibom_catalog.duckdb.gz"
         signature = (
             signature_path or manifest_path.parent / "aibom_catalog.duckdb.gz.sig"
@@ -770,12 +807,10 @@ class KBManager:
         manifest_url = self._selected_manifest_url(version=None, url=None)
         raw = self._get_manifest(manifest_url)
         if schema_major(raw.get("schema_version")) == SCHEMA_VERSION:
-            try:
-                manifest = KBManifestV2.model_validate(raw)
-            except ValidationError as exc:
-                raise KBError(f"Invalid schema-v2 manifest: {exc}") from exc
+            manifest = self._validate_manifest_v2(
+                raw, manifest_url, label="schema-v2 manifest"
+            )
             self._validate_manifest_v2_urls(manifest, manifest_url)
-            self._require_supported_cli(manifest)
             current_ver = ""
             local = self._local_manifest_path()
             if local.exists():

@@ -109,6 +109,31 @@ class KBManifestV2(BaseModel):
     contents: dict[str, Any]
     provenance: dict[str, str]
     source_candidate: KBSourceCandidate
+    # Catalog versions available per language and SDK, for example
+    # {"python": {"langchain": ["0.2.17", "0.3.25"]}}. Absent from older manifests.
+    sdk_versions: dict[str, dict[str, list[str]]] = Field(default_factory=dict)
+
+    @field_validator("sdk_versions")
+    @classmethod
+    def validate_sdk_versions(
+        cls, value: dict[str, dict[str, list[str]]]
+    ) -> dict[str, dict[str, list[str]]]:
+        for language, sdks in value.items():
+            if not language.strip() or not sdks:
+                raise ValueError("sdk_versions languages must name at least one SDK")
+            for sdk, versions in sdks.items():
+                if not sdk.strip() or not versions:
+                    raise ValueError(
+                        f"sdk_versions.{language} SDKs must list at least one version"
+                    )
+                if any(not version.strip() for version in versions) or len(
+                    set(versions)
+                ) != len(versions):
+                    raise ValueError(
+                        f"sdk_versions.{language}.{sdk} versions must be unique "
+                        "and non-empty"
+                    )
+        return value
 
     @field_validator("provenance")
     @classmethod

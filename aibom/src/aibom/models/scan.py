@@ -177,6 +177,8 @@ class ScanContext(BaseModel):
     output_file: Optional[str] = None
     config: dict[str, Any] = Field(default_factory=dict)
     kb_path: Optional[str] = None
+    # Normalized package name -> exact SDK version, from --sdk-version-pin.
+    sdk_version_pins: dict[str, str] = Field(default_factory=dict)
     llm_config: Optional[dict[str, Any]] = None
     fail_on: Optional[Severity] = None
     min_severity: Severity = Severity.INFO

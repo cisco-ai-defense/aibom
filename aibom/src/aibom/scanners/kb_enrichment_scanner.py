@@ -47,6 +47,13 @@ from ..models import (
     DetectionSource,
     ScanContext,
 )
+from ..sdk_version_resolver import (
+    SDKVersionChoice,
+    canonical_package,
+    detect_requested_versions,
+    pin_requests,
+    resolve_sdk_versions,
+)
 from ..structures import CodeAnalysisResult
 from .base import BaseScanner
 from .file_cache import read_python_source, read_text_cached
@@ -808,6 +815,7 @@ class KBEnrichmentScanner(BaseScanner):
         components: list[AIComponent] = []
 
         with CatalogDB(kb_path) as db:
+            sdk_choices = _select_sdk_versions(db, context, kb_path)
             try:
                 from ..builtin_catalog import BUILTIN_CATALOG_ENTRIES
 
@@ -912,6 +920,7 @@ class KBEnrichmentScanner(BaseScanner):
                 components.extend(_emit_suggestive_candidates(py_file, source))
 
             components.extend(_detect_cache_ai_co_occurrence(tier1_files))
+            _annotate_sdk_versions(components, kb_entries, sdk_choices)
 
         components = [
             c
@@ -925,6 +934,91 @@ class KBEnrichmentScanner(BaseScanner):
 # ---------------------------------------------------------------------------
 # Internal helpers
 # ---------------------------------------------------------------------------
+
+# Dependency files a project's exact SDK versions are read from.
+_SDK_VERSION_FILES = frozenset(
+    {"poetry.lock", "uv.lock", "requirements.txt", "pyproject.toml"}
+)
+_INSTALLED_KB_NAME = re.compile(r"^kb-(.+)\.duckdb$")
+
+
+def _kb_label(kb_path: Path) -> str:
+    match = _INSTALLED_KB_NAME.match(kb_path.name)
+    return match.group(1) if match else kb_path.name
+
+
+def _select_sdk_versions(
+    db: CatalogDB, context: ScanContext, kb_path: Path
+) -> dict[str, SDKVersionChoice]:
+    """Match each SDK against the catalog version the project requests."""
+
+    available = db.available_sdk_versions()
+    if not available:
+        return {}
+    from .dependency_scanner import _iter_scan_paths
+
+    requested = detect_requested_versions(
+        path
+        for path in _iter_scan_paths(context)
+        if path.name.lower() in _SDK_VERSION_FILES
+    )
+    requested.update(pin_requests(context.sdk_version_pins))
+    choices = resolve_sdk_versions(
+        available,
+        db.sdk_package_frameworks(),
+        requested,
+        kb_label=_kb_label(kb_path),
+    )
+    db.select_sdk_versions(
+        {framework: choice.kb_version for framework, choice in choices.items()}
+    )
+    return choices
+
+
+def _annotate_sdk_versions(
+    components: list[AIComponent],
+    kb_entries: dict[str, dict[str, Any]],
+    choices: dict[str, SDKVersionChoice],
+) -> None:
+    """Record the SDK version behind every component matched through the KB.
+
+    A component matched to a KB row (``kb_id``) or to a KB call pattern
+    (``call_pattern``) belongs to that row's framework, or else to the catalog
+    framework with the same normalized name as the component's framework.
+    ``kb_sdk_version`` is the catalog version it was matched against;
+    ``sdk_version`` and ``sdk_version_source`` are set when the project
+    requests a version of that SDK.
+    """
+
+    if not choices:
+        return
+    by_name: dict[str, str | None] = {}
+    for framework in choices:
+        key = canonical_package(framework)
+        by_name[key] = None if key in by_name else framework
+    for component in components:
+        reference = component.metadata.get("kb_id") or component.metadata.get(
+            "call_pattern"
+        )
+        if not isinstance(reference, str) or not reference:
+            continue
+        entry = kb_entries.get(reference)
+        if entry is not None and entry.get("sdk_version"):
+            framework = entry.get("framework")
+            kb_version = str(entry["sdk_version"])
+        elif component.framework:
+            framework = by_name.get(canonical_package(component.framework))
+            kb_version = None
+        else:
+            continue
+        choice = choices.get(framework) if framework else None
+        if choice is None:
+            continue
+        component.metadata["kb_sdk_version"] = kb_version or choice.kb_version
+        if choice.source is None:
+            continue
+        component.sdk_version = choice.sdk_version
+        component.metadata["sdk_version_source"] = choice.source
 
 
 def _build_kb_framework_names(db: CatalogDB) -> frozenset[str]:
