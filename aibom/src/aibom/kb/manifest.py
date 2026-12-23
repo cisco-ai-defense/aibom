@@ -74,22 +74,6 @@ class KBSignature(BaseModel):
         return self
 
 
-class KBHistoryArtifact(BaseModel):
-    """Older SDK versions published next to the primary artifact.
-
-    A catalog too large for one artifact keeps the newest version of every SDK in
-    ``duckdb`` and the older versions here. The file is signed with the manifest's
-    signing identity and activated with the primary artifact.
-    """
-
-    model_config = ConfigDict(extra="forbid", strict=True)
-
-    url: str
-    size_bytes: int = Field(gt=0)
-    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
-    signature_url: str
-
-
 class KBSourceCandidate(BaseModel):
     """Traceability link from a published artifact to its validated candidate."""
 
@@ -128,7 +112,6 @@ class KBManifestV2(BaseModel):
     # Catalog versions available per language and SDK, for example
     # {"python": {"langchain": ["0.2.17", "0.3.25"]}}. Absent from older manifests.
     sdk_versions: dict[str, dict[str, list[str]]] = Field(default_factory=dict)
-    sdk_catalog_history: KBHistoryArtifact | None = None
 
     @field_validator("sdk_versions")
     @classmethod

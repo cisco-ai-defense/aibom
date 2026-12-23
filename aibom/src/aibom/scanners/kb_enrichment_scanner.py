@@ -32,7 +32,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 
-from ..catalog_db import CatalogDB, history_path_for
+from ..catalog_db import CatalogDB
 from ..cst_parser import parse_source_code
 from ..db_loader import (
     DatabaseLoadError,
@@ -814,7 +814,7 @@ class KBEnrichmentScanner(BaseScanner):
         _LOGGER.info("KB enrichment: using %s", kb_path)
         components: list[AIComponent] = []
 
-        with _open_catalog(kb_path) as db:
+        with CatalogDB(kb_path) as db:
             sdk_choices = _select_sdk_versions(db, context, kb_path)
             try:
                 from ..builtin_catalog import BUILTIN_CATALOG_ENTRIES
@@ -940,21 +940,6 @@ _SDK_VERSION_FILES = frozenset(
     {"poetry.lock", "uv.lock", "requirements.txt", "pyproject.toml"}
 )
 _INSTALLED_KB_NAME = re.compile(r"^kb-(.+)\.duckdb$")
-
-
-def _open_catalog(kb_path: Path) -> CatalogDB:
-    """Open the KB together with its installed SDK catalog history, if any."""
-
-    history_path = history_path_for(kb_path)
-    if history_path is None:
-        return CatalogDB(kb_path)
-    try:
-        return CatalogDB(kb_path, history_path=history_path)
-    except Exception as exc:  # noqa: BLE001
-        _LOGGER.warning(
-            "Ignoring unreadable SDK catalog history %s: %s", history_path, exc
-        )
-        return CatalogDB(kb_path)
 
 
 def _kb_label(kb_path: Path) -> str:

@@ -11,10 +11,9 @@ instead of the previous O(S*N) ``LIKE '%suffix'`` full-scan pattern.
 Precedence: DuckDB > custom.  Excluded IDs are filtered out.
 
 A schema-v2 knowledge base can carry several versions of an SDK
-(``component_catalog`` keyed by ``(id, sdk_version)``), and a large one moves
-the older versions to a separate ``sdk_catalog_history`` file. Lookups then
-match one version of every framework: the newest by default, or the version
-chosen with :meth:`CatalogDB.select_sdk_versions`.
+(``component_catalog`` keyed by ``(id, sdk_version)``). Lookups then match one
+version of every framework: the newest by default, or the version chosen with
+:meth:`CatalogDB.select_sdk_versions`.
 """
 
 from __future__ import annotations
@@ -30,20 +29,6 @@ from .sdk_version_resolver import canonical_package, sort_versions
 LOGGER = logging.getLogger(__name__)
 
 _CATALOG_COLS = "id, label, concept, framework, sig_name, type, catalog_label"
-
-# File-name suffix of the older-SDK-version catalog installed next to a KB
-# (``kb-<version>.duckdb`` -> ``kb-<version>.history.duckdb``).
-HISTORY_SUFFIX = ".history.duckdb"
-
-
-def history_path_for(db_path: Path) -> Path | None:
-    """Return the installed SDK catalog history next to *db_path*, if any."""
-
-    path = Path(db_path)
-    if path.name.endswith(HISTORY_SUFFIX) or path.suffix != ".duckdb":
-        return None
-    candidate = path.with_name(path.name[: -len(".duckdb")] + HISTORY_SUFFIX)
-    return candidate if candidate.is_file() else None
 
 
 def is_excluded(name: str, patterns: List[str]) -> bool:
@@ -63,7 +48,7 @@ class CatalogDB:
     index) can be created without modifying the catalog file.
     """
 
-    def __init__(self, db_path: Path, *, history_path: Path | None = None) -> None:
+    def __init__(self, db_path: Path) -> None:
         self._db_path = Path(db_path)
         if not self._db_path.exists():
             raise FileNotFoundError(f"DuckDB catalog not found at {self._db_path}")
@@ -72,17 +57,16 @@ class CatalogDB:
         self._excludes: List[str] = []
         self._token_table: str | None = None
 
-        self._history_attached = False
         self._selection: Dict[str, str] = {}
         self._connection = duckdb.connect()
         try:
-            self._open(history_path)
+            self._open()
         except BaseException:
             self._connection.close()
             self._connection = None
             raise
 
-    def _open(self, history_path: Path | None) -> None:
+    def _open(self) -> None:
         safe_path = str(self._db_path).replace("'", "''")
         self._connection.execute(f"ATTACH '{safe_path}' AS kb (READ_ONLY)")
 
@@ -98,28 +82,18 @@ class CatalogDB:
         self._versioned = "sdk_version" in kb_cols
 
         if self._versioned:
-            source = "SELECT * FROM kb.component_catalog"
-            if history_path is not None:
-                self._attach_history(Path(history_path))
-                source += " UNION ALL BY NAME SELECT * FROM hist.component_catalog"
-            self._connection.execute(f"CREATE VIEW _all_components AS {source}")
             self._connection.execute(
                 "CREATE TABLE _sdk_selection "
                 "(framework VARCHAR, sdk_version VARCHAR NOT NULL)"
             )
             self._connection.execute(
                 "CREATE VIEW component_catalog AS "
-                "SELECT c.* FROM _all_components c JOIN _sdk_selection s "
+                "SELECT c.* FROM kb.component_catalog c JOIN _sdk_selection s "
                 "ON c.framework IS NOT DISTINCT FROM s.framework "
                 "AND c.sdk_version = s.sdk_version"
             )
             self._write_selection(self._default_selection())
         else:
-            if history_path is not None:
-                LOGGER.warning(
-                    "Ignoring SDK catalog history %s: the KB has no SDK versions",
-                    history_path,
-                )
             self._connection.execute(
                 "CREATE VIEW component_catalog AS SELECT * FROM kb.component_catalog"
             )
@@ -135,25 +109,6 @@ class CatalogDB:
         )
         if self._versioned:
             self._catalog_cols += ", sdk_version"
-
-    def _attach_history(self, history_path: Path) -> None:
-        if not history_path.is_file():
-            raise FileNotFoundError(f"SDK catalog history not found at {history_path}")
-        safe_path = str(history_path).replace("'", "''")
-        self._connection.execute(f"ATTACH '{safe_path}' AS hist (READ_ONLY)")
-        self._history_attached = True
-        hist_cols = {
-            r[0]
-            for r in self._connection.execute(
-                "SELECT column_name FROM information_schema.columns "
-                "WHERE table_catalog = 'hist' AND table_name = 'component_catalog'"
-            ).fetchall()
-        }
-        if "sdk_version" not in hist_cols:
-            raise ValueError(
-                f"SDK catalog history {history_path} has no versioned "
-                "component_catalog table"
-            )
 
     def _default_selection(self) -> Dict[str, str]:
         return {
@@ -182,12 +137,10 @@ class CatalogDB:
     def close(self) -> None:
         """Close the DuckDB connection (idempotent)."""
         if self._connection is not None:
-            aliases = ["hist", "kb"] if self._history_attached else ["kb"]
-            for alias in aliases:
-                try:
-                    self._connection.execute(f"DETACH {alias}")
-                except Exception:  # noqa: BLE001
-                    pass
+            try:
+                self._connection.execute("DETACH kb")
+            except Exception:  # noqa: BLE001
+                pass
             self._connection.close()
             self._connection = None
 
@@ -279,13 +232,12 @@ class CatalogDB:
     def available_sdk_versions(self) -> Dict[str, List[str]]:
         """Return every framework's catalog versions, oldest first.
 
-        Includes the attached SDK catalog history. Empty for a KB without SDK
-        versions.
+        Empty for a KB without SDK versions.
         """
         if not self._versioned:
             return {}
         rows = self._connection.execute(
-            "SELECT DISTINCT framework, sdk_version FROM _all_components"
+            "SELECT DISTINCT framework, sdk_version FROM kb.component_catalog"
         ).fetchall()
         versions: Dict[str, set[str]] = {}
         for framework, sdk_version in rows:
@@ -325,26 +277,24 @@ class CatalogDB:
     def sdk_package_frameworks(self) -> Dict[str, set[str]]:
         """Map each normalized PyPI package name to the frameworks it ships.
 
-        Read from ``sdk_catalog`` (and the attached history) when present.
+        Read from ``sdk_catalog`` when present.
         """
         if not self._versioned:
             return {}
-        sources = ["kb"] + (["hist"] if self._history_attached else [])
+        try:
+            rows = self._connection.execute(
+                "SELECT DISTINCT package_name, framework FROM kb.sdk_catalog "
+                "WHERE lower(ecosystem) = 'pypi' AND package_name IS NOT NULL "
+                "AND framework IS NOT NULL"
+            ).fetchall()
+        except duckdb.Error:
+            LOGGER.debug("sdk_catalog not readable", exc_info=True)
+            return {}
         mapping: Dict[str, set[str]] = {}
-        for alias in sources:
-            try:
-                rows = self._connection.execute(
-                    f"SELECT DISTINCT package_name, framework FROM {alias}.sdk_catalog "
-                    "WHERE lower(ecosystem) = 'pypi' AND package_name IS NOT NULL "
-                    "AND framework IS NOT NULL"
-                ).fetchall()
-            except duckdb.Error:
-                LOGGER.debug("sdk_catalog not readable in %s", alias, exc_info=True)
-                continue
-            for package_name, framework in rows:
-                mapping.setdefault(canonical_package(str(package_name)), set()).add(
-                    str(framework)
-                )
+        for package_name, framework in rows:
+            mapping.setdefault(canonical_package(str(package_name)), set()).add(
+                str(framework)
+            )
         return mapping
 
     def add_custom_entries(self, entries: List[Dict[str, Any]]) -> None:

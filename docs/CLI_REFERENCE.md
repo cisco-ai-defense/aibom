@@ -328,17 +328,7 @@ SHA-256 and detached ECDSA P-256 signature, and only then atomically replace the
 active cache. A failed upgrade leaves the last-known-good KB active.
 `min_cli_version` is read before the strict manifest check, so a manifest that
 needs a newer CLI reports the required version and the upgrade command rather
-than a validation error.
-
-A large knowledge base publishes its older SDK versions as a second signed object,
-named by the manifest's `sdk_catalog_history` (`url`, `size_bytes`, `sha256`,
-`signature_url`). The CLI downloads it from the same version prefix, verifies its
-SHA-256 and signature with the same public key, and installs it next to the KB as
-`kb-<version>.history.duckdb`; scans of `kb-<version>.duckdb` then include those
-versions. With `--prefetched-manifest`, the object is read from the sibling
-`sdk_catalog_history.duckdb.gz` and `sdk_catalog_history.duckdb.gz.sig` files.
-
-The default pointer is
+than a validation error. The default pointer is
 `https://cisco-ai-defense-public.s3.us-west-2.amazonaws.com/aibom/kb/manifest.json`;
 CLI 1.x release artifacts and their frozen schema-v1 manifest are unaffected.
 
@@ -371,15 +361,12 @@ cisco-aibom kb info
 ```
 
 For a schema-v2 manifest, this offline command also displays
-`schema_version`, `vocabulary_version`, and the 20-concept vocabulary, plus
-`history_path` and `history_entity_count` when an SDK catalog history is
-installed. See
+`schema_version`, `vocabulary_version`, and the 20-concept vocabulary. See
 [Schema-v2 concept vocabulary](concept-vocabulary.md).
 
 ### `kb verify`
 
-Verify the compressed SHA-256, detached signature, and installed DuckDB, and the
-same for the SDK catalog history when the manifest declares one.
+Verify the compressed SHA-256, detached signature, and installed DuckDB.
 
 ```bash
 cisco-aibom kb verify

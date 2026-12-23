@@ -84,19 +84,23 @@ def _catalog(path: Path, rows: list[tuple[str, str]]) -> None:
 
 
 @pytest.fixture()
-def split_kb(tmp_path: Path, monkeypatch) -> Path:
-    """An installed KB whose older SDK version lives in the history file."""
+def multi_version_kb(tmp_path: Path, monkeypatch) -> Path:
+    """An installed KB with two versions of the ``demo_sdk`` SDK."""
 
     monkeypatch.delenv("AIBOM_MANIFEST_PATH", raising=False)
     kb_dir = tmp_path / "catalogs"
     kb_dir.mkdir()
-    primary = kb_dir / "kb-2026.1.0.duckdb"
-    _catalog(primary, [("Agent", "2.0.0"), ("Planner", "2.0.0")])
+    kb = kb_dir / "kb-2026.1.0.duckdb"
     _catalog(
-        kb_dir / "kb-2026.1.0.history.duckdb",
-        [("Agent", "1.0.0"), ("OldAgent", "1.0.0")],
+        kb,
+        [
+            ("Agent", "2.0.0"),
+            ("Planner", "2.0.0"),
+            ("Agent", "1.0.0"),
+            ("OldAgent", "1.0.0"),
+        ],
     )
-    return primary
+    return kb
 
 
 def _scan(
@@ -123,8 +127,10 @@ def _scan(
     }
 
 
-def test_unpinned_scan_matches_the_newest_version_without_a_source(split_kb, tmp_path):
-    found = _scan(split_kb, tmp_path / "project", "demo-sdk>=1\n", None)
+def test_unpinned_scan_matches_the_newest_version_without_a_source(
+    multi_version_kb, tmp_path
+):
+    found = _scan(multi_version_kb, tmp_path / "project", "demo-sdk>=1\n", None)
     assert sorted(found) == ["a", "c"]
     for component in found.values():
         assert component.sdk_version is None
@@ -132,8 +138,8 @@ def test_unpinned_scan_matches_the_newest_version_without_a_source(split_kb, tmp
         assert "sdk_version_source" not in component.metadata
 
 
-def test_requirements_pin_selects_the_history_version(split_kb, tmp_path):
-    found = _scan(split_kb, tmp_path / "project", "demo-sdk==1.0.0\n", None)
+def test_requirements_pin_selects_the_older_version(multi_version_kb, tmp_path):
+    found = _scan(multi_version_kb, tmp_path / "project", "demo-sdk==1.0.0\n", None)
     assert sorted(found) == ["a", "b"]
     for component in found.values():
         assert component.sdk_version == "1.0.0"
@@ -141,21 +147,24 @@ def test_requirements_pin_selects_the_history_version(split_kb, tmp_path):
         assert component.metadata["kb_sdk_version"] == "1.0.0"
 
 
-def test_pyproject_pin_is_reported_as_pyproject(split_kb, tmp_path):
+def test_pyproject_pin_is_reported_as_pyproject(multi_version_kb, tmp_path):
     project = tmp_path / "project"
     project.mkdir()
     (project / "pyproject.toml").write_text(
         '[project]\nname = "app"\ndependencies = ["demo-sdk==2.0.0"]\n',
         encoding="utf-8",
     )
-    found = _scan(split_kb, project, None, None)
+    found = _scan(multi_version_kb, project, None, None)
     assert sorted(found) == ["a", "c"]
     assert {c.metadata["sdk_version_source"] for c in found.values()} == {"pyproject"}
 
 
-def test_cli_pin_overrides_the_detected_version(split_kb, tmp_path):
+def test_cli_pin_overrides_the_detected_version(multi_version_kb, tmp_path):
     found = _scan(
-        split_kb, tmp_path / "project", "demo-sdk==2.0.0\n", {"demo-sdk": "1.0.0"}
+        multi_version_kb,
+        tmp_path / "project",
+        "demo-sdk==2.0.0\n",
+        {"demo-sdk": "1.0.0"},
     )
     assert sorted(found) == ["a", "b"]
     for component in found.values():
@@ -163,9 +172,9 @@ def test_cli_pin_overrides_the_detected_version(split_kb, tmp_path):
         assert component.metadata["sdk_version_source"] == "pin"
 
 
-def test_missing_version_falls_back_and_warns(split_kb, tmp_path, caplog):
+def test_missing_version_falls_back_and_warns(multi_version_kb, tmp_path, caplog):
     with caplog.at_level(logging.WARNING):
-        found = _scan(split_kb, tmp_path / "project", "demo-sdk==1.5.0\n", None)
+        found = _scan(multi_version_kb, tmp_path / "project", "demo-sdk==1.5.0\n", None)
     assert sorted(found) == ["a", "b"]
     for component in found.values():
         assert component.sdk_version == "1.5.0"
@@ -177,21 +186,17 @@ def test_missing_version_falls_back_and_warns(split_kb, tmp_path, caplog):
     assert "matching against demo_sdk 1.0.0 instead" in caplog.text
 
 
-def test_scan_without_the_history_file_uses_the_primary_versions(split_kb, tmp_path):
-    split_kb.with_name("kb-2026.1.0.history.duckdb").unlink()
-    found = _scan(split_kb, tmp_path / "project", "demo-sdk==1.0.0\n", None)
+def test_version_older_than_every_catalog_version_uses_the_oldest(
+    tmp_path, monkeypatch
+):
+    monkeypatch.delenv("AIBOM_MANIFEST_PATH", raising=False)
+    kb = tmp_path / "kb-2026.1.0.duckdb"
+    _catalog(kb, [("Agent", "2.0.0"), ("Planner", "2.0.0")])
+    found = _scan(kb, tmp_path / "project", "demo-sdk==1.0.0\n", None)
     assert sorted(found) == ["a", "c"]
     for component in found.values():
         assert component.metadata["sdk_version_source"] == "fallback"
         assert component.metadata["kb_sdk_version"] == "2.0.0"
-
-
-def test_unreadable_history_is_ignored_with_a_warning(split_kb, tmp_path, caplog):
-    split_kb.with_name("kb-2026.1.0.history.duckdb").write_bytes(b"not duckdb")
-    with caplog.at_level(logging.WARNING):
-        found = _scan(split_kb, tmp_path / "project", None, None)
-    assert sorted(found) == ["a", "c"]
-    assert "Ignoring unreadable SDK catalog history" in caplog.text
 
 
 def _component(**metadata) -> AIComponent:

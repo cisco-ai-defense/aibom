@@ -11,7 +11,7 @@ from pathlib import Path
 import duckdb
 import pytest
 
-from aibom.catalog_db import CatalogDB, history_path_for
+from aibom.catalog_db import CatalogDB
 
 _COMPONENT_TABLE = """
 CREATE TABLE component_catalog (
@@ -144,52 +144,12 @@ def test_rejects_a_version_the_kb_does_not_carry(multi_version_kb):
             db.select_sdk_versions({"absent": "1.0"})
 
 
-def test_history_versions_join_the_primary_catalog(tmp_path):
-    primary = _catalog(
-        tmp_path / "kb-2.0.duckdb",
-        [("demo_sdk.Agent", "agent", "demo_sdk", "2.0.0")],
-    )
-    history = _catalog(
-        tmp_path / "kb-2.0.history.duckdb",
-        [
-            ("demo_sdk.Agent", "agent", "demo_sdk", "1.0.0"),
-            ("demo_sdk.OldAgent", "agent", "demo_sdk", "1.0.0"),
-        ],
-    )
-    assert history_path_for(primary) == history
-    with CatalogDB(primary, history_path=history) as db:
-        assert db.available_sdk_versions() == {"demo_sdk": ["1.0.0", "2.0.0"]}
-        assert _ids(db, ["Agent", "OldAgent"]) == [("demo_sdk.Agent", "2.0.0")]
-        db.select_sdk_versions({"demo_sdk": "1.0.0"})
-        assert _ids(db, ["Agent", "OldAgent"]) == [
-            ("demo_sdk.Agent", "1.0.0"),
-            ("demo_sdk.OldAgent", "1.0.0"),
-        ]
-        assert db.sdk_package_frameworks() == {"demo-sdk": {"demo_sdk"}}
-
-
-def test_history_path_for_requires_an_installed_sibling(tmp_path):
-    primary = _catalog(tmp_path / "kb-3.0.duckdb", [])
-    assert history_path_for(primary) is None
-    assert history_path_for(tmp_path / "kb-3.0.history.duckdb") is None
-    assert history_path_for(tmp_path / "catalog.db") is None
-
-
-def test_unversioned_history_is_rejected_and_the_connection_closed(tmp_path):
-    primary = _catalog(
-        tmp_path / "kb-4.0.duckdb",
-        [("demo_sdk.Agent", "agent", "demo_sdk", "2.0.0")],
-    )
-    history = tmp_path / "kb-4.0.history.duckdb"
-    connection = duckdb.connect(str(history))
-    connection.execute("CREATE TABLE component_catalog (id VARCHAR)")
-    connection.close()
-    with pytest.raises(ValueError, match="no versioned component_catalog"):
-        CatalogDB(primary, history_path=history)
-    with pytest.raises(FileNotFoundError, match="SDK catalog history not found"):
-        CatalogDB(primary, history_path=tmp_path / "missing.duckdb")
-    # The history file is not held open after the failed attach.
-    duckdb.connect(str(history)).close()
+def test_maps_pypi_packages_to_their_frameworks(multi_version_kb):
+    with CatalogDB(multi_version_kb) as db:
+        assert db.sdk_package_frameworks() == {
+            "demo-sdk": {"demo_sdk"},
+            "other-sdk": {"other_sdk"},
+        }
 
 
 def test_legacy_catalog_without_sdk_versions_is_unchanged(tmp_path):
