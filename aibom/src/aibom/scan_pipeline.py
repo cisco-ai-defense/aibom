@@ -1204,6 +1204,7 @@ class ScanPipeline:
         output_file: str | None = None,
         llm_config: dict[str, Any] | None = None,
         kb_path: str | None = None,
+        kb_resolved: bool = False,
         fail_on: Any | None = None,
         min_severity: Any | None = None,
         strict: bool = False,
@@ -1231,6 +1232,7 @@ class ScanPipeline:
         self.output_file = output_file
         self.llm_config = llm_config
         self.kb_path = kb_path
+        self.kb_resolved = kb_resolved
         self.fail_on = fail_on
         self.min_severity = min_severity
         self.strict = strict
@@ -1308,6 +1310,7 @@ class ScanPipeline:
             "paths": self.scan_paths,
             "output_format": self.output_format,
             "exclude_patterns": self.exclude_patterns,
+            "kb_resolved": self.kb_resolved,
         }
         if self.output_file is not None:
             ctx_kwargs["output_file"] = self.output_file

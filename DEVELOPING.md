@@ -58,25 +58,14 @@ This starts the headless FastAPI server and exposes:
 
 ## Knowledge Base and Versioning Rules
 
-The analyzer uses a DuckDB catalog and manifest under `aibom/`:
+Set the analyzer version in `[project].version` in `aibom/pyproject.toml`.
+The V2 catalog has its own version. Its distribution manifest declares the
+minimum compatible analyzer version through `min_cli_version`.
 
-- `aibom/src/aibom/manifest.json`
-- `aibom/pyproject.toml`
-
-Before running analysis, ensure a local catalog file is available via `AIBOM_DB_PATH` or the `duckdb_file` entry in `aibom/src/aibom/manifest.json`.
-
-When changing analyzer/catalog version:
-
-1. Update `[project].version` in `aibom/pyproject.toml`.
-2. Update `analyzer_version` and `schema_version` in `aibom/src/aibom/manifest.json`.
-3. Ensure the same version appears in `duckdb_file`.
-4. Recompute SHA-256 and update `duckdb_sha256`:
-
-```bash
-shasum -a 256 /path/to/aibom_catalog-<version>.duckdb
-```
-
-CI (`version-sync.yml`) validates these fields stay in sync.
+Run `uv run cisco-aibom kb download` from the `aibom/` package directory to
+install a catalog explicitly. For a custom DuckDB file, set `AIBOM_DB_PATH`
+and `AIBOM_DB_SHA256`, or point `AIBOM_MANIFEST_PATH` to a manifest with
+`duckdb_file` and `duckdb_sha256`.
 
 ## Useful Environment Variables
 

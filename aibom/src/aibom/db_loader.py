@@ -10,17 +10,16 @@ import hashlib
 import json
 import logging
 import os
+from contextlib import ExitStack
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional, Tuple
 
-from importlib import resources as importlib_resources
 from rich.console import Console
 
 from .kb.vocabulary import SCHEMA_VERSION, schema_major
 
 _LOGGER = logging.getLogger(__name__)
-
-BUNDLED_DB_SHA256 = "0000000000000000000000000000000000000000000000000000000000000000"
 
 
 class DatabaseLoadError(RuntimeError):
@@ -29,6 +28,84 @@ class DatabaseLoadError(RuntimeError):
 
 class UnsupportedDatabaseSchemaError(DatabaseLoadError):
     """Raised when the configured KB requires a newer CLI generation."""
+
+
+@dataclass(frozen=True)
+class ScanCatalog:
+    """A validated local catalog and its report metadata."""
+
+    path: Path
+    kb_version: str = ""
+    schema_version: str | int = ""
+    build_type: str = ""
+    sha256: str = ""
+
+    def report_identity(self, cli_version: str) -> dict[str, str | int]:
+        return {
+            "kb_version": self.kb_version,
+            "schema_version": self.schema_version,
+            "build_type": self.build_type,
+            "cli_version": cli_version,
+        }
+
+
+def has_catalog_override() -> bool:
+    return bool(
+        os.environ.get("AIBOM_DB_PATH") or os.environ.get("AIBOM_MANIFEST_PATH")
+    )
+
+
+def resolve_scan_catalog(
+    *, refresh: bool = False, resources: ExitStack | None = None
+) -> ScanCatalog | None:
+    """Select a local override or resolve the V2 installation for this scan."""
+
+    if has_catalog_override():
+        manifest, manifest_path = _load_manifest()
+        if os.environ.get("AIBOM_MANIFEST_PATH") and manifest is None:
+            raise DatabaseLoadError(
+                "AIBOM_MANIFEST_PATH does not contain a valid manifest."
+            )
+        values = manifest or {}
+        path, digest = _ensure_manifest_database(values, manifest_path)
+        # A local override can point at unrelated bytes. Only retain manifest
+        # metadata if its local (uncompressed) checksum identifies this file.
+        recorded = values.get("duckdb_sha256")
+        if not isinstance(recorded, str) or recorded.lower() != digest:
+            values = {}
+        version = values.get("kb_version") or values.get("analyzer_version")
+        schema = values.get("schema_version")
+        build_type = values.get("build_type")
+        return ScanCatalog(
+            path=path,
+            kb_version=version if isinstance(version, str) else "",
+            schema_version=schema if isinstance(schema, (str, int)) else "",
+            build_type=build_type if isinstance(build_type, str) else "",
+            sha256=digest,
+        )
+
+    # Keep the dependency one-way when KBManager is initialized by callers.
+    from .kb.manager import KBError, KBManager
+
+    try:
+        manager = KBManager()
+        installed = manager.resolve_v2_catalog(refresh=refresh)
+        if installed is None:
+            return None
+        path, manifest = installed
+        if resources is not None:
+            path = resources.enter_context(
+                manager.snapshot_scan_catalog(path, manifest)
+            )
+    except (KBError, OSError) as exc:
+        raise DatabaseLoadError(str(exc)) from exc
+    return ScanCatalog(
+        path=path,
+        kb_version=manifest.kb_version,
+        schema_version=manifest.schema_version,
+        build_type=manifest.build_type,
+        sha256=manifest.duckdb.sha256,
+    )
 
 
 def require_supported_manifest_schema(
@@ -62,32 +139,46 @@ def ensure_local_database(console: Optional[Console] = None) -> Path:
 
     manifest, manifest_path = _load_manifest()
     require_supported_manifest_schema(manifest)
+    path, _ = _ensure_manifest_database(manifest or {}, manifest_path)
+    return path
+
+
+def _ensure_manifest_database(
+    manifest: dict, manifest_path: Path | None
+) -> tuple[Path, str]:
+    """Resolve a local override whose checksum covers the raw DuckDB file."""
+
     env_db_path = os.environ.get("AIBOM_DB_PATH")
     has_env_db_path = bool(env_db_path)
     env_db_sha = os.environ.get("AIBOM_DB_SHA256")
 
-    db_sha = env_db_sha or (manifest or {}).get("duckdb_sha256") or BUNDLED_DB_SHA256
-    if not db_sha or set(db_sha) == {"0"}:
+    db_sha = env_db_sha or manifest.get("duckdb_sha256")
+    if not isinstance(db_sha, str) or not db_sha or set(db_sha) == {"0"}:
         raise DatabaseLoadError(
-            "duckdb_sha256 is missing. Provide a checksum via manifest.json or AIBOM_DB_SHA256."
+            "duckdb_sha256 is missing. "
+            "Provide a checksum via AIBOM_MANIFEST_PATH or AIBOM_DB_SHA256."
         )
-    db_path_value = env_db_path if has_env_db_path else (manifest or {}).get("duckdb_file")
-    if not db_path_value:
+    db_path_value = env_db_path if has_env_db_path else manifest.get("duckdb_file")
+    if not isinstance(db_path_value, str) or not db_path_value:
         raise DatabaseLoadError(
             "AIBOM_DB_PATH/duckdb_file is not set in env or manifest.json. Configure the local DuckDB file path before running the analyzer."
         )
     db_path = _resolve_db_path(db_path_value, has_env_db_path, manifest_path)
-    if not db_path.exists():
+    if not db_path.is_file():
         raise DatabaseLoadError(
             f"DuckDB catalog file not found at {db_path}. Set AIBOM_DB_PATH or update duckdb_file in manifest.json."
         )
-    if not _verify_checksum(db_path, db_sha):
+    try:
+        verified = _verify_checksum(db_path, db_sha)
+    except OSError as exc:
+        raise DatabaseLoadError(f"Could not read DuckDB catalog at {db_path}.") from exc
+    if not verified:
         raise DatabaseLoadError(
             "Local DuckDB checksum mismatch. Verify AIBOM_DB_SHA256."
         )
 
     _LOGGER.info("Using DuckDB knowledge base at %s", db_path)
-    return db_path
+    return db_path, db_sha.lower()
 
 
 def _resolve_db_path(
@@ -123,44 +214,19 @@ def _verify_checksum(path: Path, expected_sha: str) -> bool:
 
 
 def _load_manifest() -> Tuple[Optional[dict], Optional[Path]]:
-    """Load manifest.json if present, returning parsed manifest and source path."""
-    path: Optional[Path] = None
-
+    """Load an explicitly configured catalog override manifest."""
     env_manifest = os.environ.get("AIBOM_MANIFEST_PATH")
-    if env_manifest:
-        path = Path(env_manifest).expanduser()
-    else:
-        path = _default_manifest_path()
+    if not env_manifest:
+        return None, None
 
-    if not path or not path.exists():
+    path = Path(env_manifest).expanduser()
+    if not path.exists():
         return None, None
 
     try:
         with open(path, "r", encoding="utf-8") as file_obj:
-            return json.load(file_obj), path
+            contents = json.load(file_obj)
+        return (contents if isinstance(contents, dict) else None), path
     except Exception as exc:  # noqa: BLE001
         _LOGGER.debug("Failed to load manifest.json from %s: %s", path, exc)
         return None, path
-
-
-def _default_manifest_path() -> Optional[Path]:
-    """Resolve a default manifest, preferring packaged configuration."""
-
-    try:
-        pkg_root = importlib_resources.files(__package__.split(".")[0])
-        pkg_root_path = Path(str(pkg_root))
-        packaged = pkg_root_path / "manifest.json"
-        if packaged.exists():
-            return packaged
-    except Exception:
-        pass
-
-    cwd_manifest = Path.cwd() / "manifest.json"
-    if cwd_manifest.exists():
-        return cwd_manifest
-
-    module_manifest = Path(__file__).resolve().parent / "manifest.json"
-    if module_manifest.exists():
-        return module_manifest
-
-    return None

@@ -5,7 +5,7 @@
 | Layer | Responsibilities |
 |-------|------------------|
 | **CLI (Typer + Rich)** | Provides `analyze`, `report`, `watch`, `diff`, `benchmark`, `kb`, `cache`, and `plugin` commands. Loads `.env` configuration, validates options, configures logging, and renders Rich summaries. |
-| **Config + Manifest** | Loads `manifest.json` from `AIBOM_MANIFEST_PATH`, packaged defaults, or CWD fallback. Environment overrides for DB path, SHA, and post URL. |
+| **Config + Manifest** | Resolves the installed V2 catalog through its local manifest. Supports explicit catalog overrides through `AIBOM_MANIFEST_PATH` or `AIBOM_DB_PATH` and `AIBOM_DB_SHA256`. |
 | **Knowledge Base Loader** | Resolves a local DuckDB catalog path (from env or manifest), verifies SHA-256, and returns the validated file path. |
 | **Source Resolver** | Distinguishes local paths, container images, and remote repos. For images, runs tiered container extraction (Docker/Podman/nerdctl/Buildah/Skopeo/Crane/tarball). For remote repos, clones via platform adapters (GitHub/GitLab/Bitbucket). |
 | **Scan Pipeline** | Four-stage orchestrator: Scan → Cross-Ref → Agentic → Assemble. Runs all registered scanners, resolves env-var references, classifies all candidates via the mandatory LLM agent, and applies filtering. |
@@ -186,8 +186,8 @@ Components referencing env vars (e.g., `os.getenv("MODEL_NAME")`) are resolved t
 
 ## 9. Knowledge Base Strategy
 
-- Manifest keys: `duckdb_sha256` and `duckdb_file`, with env overrides (`AIBOM_DB_PATH`, `AIBOM_DB_SHA256`).
-- `duckdb_file` is resolved relative to `manifest.json` when not absolute.
+- The installed V2 manifest identifies the active DuckDB catalog and records its version and compatibility requirements.
+- An explicit override manifest can provide `duckdb_sha256` and `duckdb_file`. A relative `duckdb_file` is resolved from the override manifest's directory.
 - Catalog lookup uses suffix matching on fully qualified symbol names.
 - The KB is used for enrichment: matching detected symbols against known AI framework components to add category, framework, and metadata.
 - Custom entries from `.aibom.yaml` are merged with lowest precedence (DuckDB > supplemental > custom).

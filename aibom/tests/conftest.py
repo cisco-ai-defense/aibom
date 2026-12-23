@@ -19,8 +19,22 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from aibom.models import ScanContext
 from aibom.scanners.base import BaseScanner
+
+
+@pytest.fixture(autouse=True)
+def _isolate_catalog_cache(monkeypatch, tmp_path):
+    """Keep test scans offline and isolated from the user's catalog cache."""
+    from aibom.kb.manager import KBManager
+
+    monkeypatch.setenv("AIBOM_NO_NETWORK", "1")
+    monkeypatch.setattr(KBManager, "_user_root", lambda _: tmp_path / "kb-data")
+    monkeypatch.setattr(
+        KBManager, "_config_path", lambda _: tmp_path / "kb-config.json"
+    )
 
 
 def run_scanner(

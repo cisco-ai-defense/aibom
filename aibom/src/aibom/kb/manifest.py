@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+import re
+from datetime import datetime
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -48,6 +50,60 @@ class KBArtifact(BaseModel):
     url: str
     size_bytes: int = Field(gt=0)
     sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class KBReleaseEnvelope(BaseModel):
+    """Signed JSON payload in a catalog pointer or a version's release.json."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    payload: str = Field(min_length=1)
+    algorithm: Literal["ECDSA_SHA_256"]
+    key_id: str = Field(min_length=1)
+    signature: str = Field(min_length=1)
+
+
+class KBVersionManifestReference(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    url: str
+    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class KBInstalledDuckDB(BaseModel):
+    """Expected bytes of the DuckDB catalog after decompression."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    size_bytes: int = Field(gt=0)
+    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class KBReleaseMetadata(BaseModel):
+    """Fields needed to resolve the catalog in the signed publisher payload."""
+
+    model_config = ConfigDict(strict=True)
+
+    type: Literal["aibom-kb-release-metadata/v1"]
+    schema_version: Literal[2]
+    artifact_state: Literal["authoritative", "rehearsal"] | None = None
+    kb_version: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+    published_at: datetime
+    duckdb: KBArtifact
+    installed_duckdb: KBInstalledDuckDB
+    version_manifest: KBVersionManifestReference
+    key_id: str = Field(min_length=1)
+
+    @field_validator("published_at", mode="before")
+    @classmethod
+    def validate_published_at(cls, value: Any) -> datetime:
+        # The publisher emits UTC RFC3339 with at most millisecond precision.
+        if not isinstance(value, str) or not re.fullmatch(
+            r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,3})?Z",
+            value,
+        ):
+            raise ValueError("published_at must be a UTC RFC 3339 timestamp")
+        return datetime.fromisoformat(value)
 
 
 class KBSignature(BaseModel):

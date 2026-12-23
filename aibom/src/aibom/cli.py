@@ -24,6 +24,7 @@ import sys
 import time
 import uuid
 from collections import Counter
+from contextlib import ExitStack
 from datetime import datetime
 from importlib import resources as importlib_resources
 from pathlib import Path
@@ -57,10 +58,7 @@ from .custom_catalog import (
     CustomCatalogConfig,
     load_custom_catalog,
 )
-from .db_loader import (
-    UnsupportedDatabaseSchemaError,
-    require_supported_manifest_schema,
-)
+from .db_loader import DatabaseLoadError, resolve_scan_catalog
 from .kb.manager import KBError, KBManager
 from .llm_factory import ensure_llm_runtime_available
 from .models.enums import Severity as SeverityEnum
@@ -328,6 +326,7 @@ def _scan_cache_settings(
     agentic_review_secrets: bool,
     container_tier: str,
     custom_catalog: Optional[Path],
+    catalog_fingerprint: dict[str, str | int],
     atr_enrichment: bool,
 ) -> Dict[str, Any]:
     """Build a stable settings payload for persistent scan-cache keys."""
@@ -356,6 +355,7 @@ def _scan_cache_settings(
         "agentic_review_secrets": agentic_review_secrets,
         "container_tier": container_tier,
         "custom_catalog": _file_cache_fingerprint(custom_catalog),
+        "catalog_fingerprint": catalog_fingerprint,
         # ATR enrichment changes the output shape (security_enrichment metadata /
         # ATR tags), so it MUST namespace the cache key — otherwise a cached
         # default run is served to an --atr-enrichment run (tags suppressed) and
@@ -1308,6 +1308,7 @@ def report_command(
 
 @app.command("analyze")
 def analyze(
+    ctx: typer.Context,
     sources: Optional[List[str]] = typer.Argument(
         None, help="A list of source directories or container images to analyze."
     ),
@@ -1647,8 +1648,8 @@ def analyze(
         "--no-network",
         envvar="AIBOM_NO_NETWORK",
         help=(
-            "Disable package-liveness freshness requests. Frozen knowledge-base "
-            "snapshot fields are still included when available."
+            "Disable S3 catalog refreshes and package-liveness freshness requests. "
+            "Frozen snapshot fields are still included when available."
         ),
     ),
     liveness_only_snapshot: bool = typer.Option(
@@ -1788,15 +1789,6 @@ def analyze(
     ),
 ):
     """Analyzes a Python codebase to generate an AI BOM."""
-    try:
-        require_supported_manifest_schema()
-    except UnsupportedDatabaseSchemaError as exc:
-        console.print(
-            f"[bold red]Knowledge base upgrade required:[/] {escape(str(exc))}",
-            highlight=False,
-        )
-        raise typer.Exit(code=1) from None
-
     if output_format not in _VALID_OUTPUT_FORMATS:
         valid = ", ".join(sorted(_VALID_OUTPUT_FORMATS))
         console.print(
@@ -1941,6 +1933,29 @@ def analyze(
         logging.error(f"--output-file is required for '{output_format}' format.")
         raise typer.Exit(code=1)
 
+    try:
+        catalog = resolve_scan_catalog(
+            refresh=not no_network, resources=ctx.with_resource(ExitStack())
+        )
+    except DatabaseLoadError as exc:
+        console.print(
+            f"[bold red]Could not load knowledge base:[/] {escape(str(exc))}",
+            highlight=False,
+        )
+        raise typer.Exit(code=1) from None
+
+    kb_stamp = (
+        catalog.report_identity(ANALYZER_VERSION)
+        if catalog
+        else dict(
+            kb_version="",
+            schema_version="",
+            build_type="",
+            cli_version=ANALYZER_VERSION,
+        )
+    )
+    catalog_fingerprint = {**kb_stamp, "kb_sha256": catalog.sha256 if catalog else ""}
+
     all_analysis_outputs = {}
     run_errors: List[Dict[str, Any]] = []
     source_outcomes: Dict[str, Dict[str, Any]] = {}
@@ -1959,6 +1974,7 @@ def analyze(
         "prompt_tokens": 0,
         "completion_tokens": 0,
         "cached_tokens": 0,
+        **kb_stamp,
     }
     from .agentic_telemetry import (
         GalileoTelemetryConfig,
@@ -2034,6 +2050,7 @@ def analyze(
         agentic_review_secrets=agentic_review_secrets,
         container_tier=container_tier,
         custom_catalog=custom_catalog,
+        catalog_fingerprint=catalog_fingerprint,
         atr_enrichment=atr_enrichment,
     )
     agentic_cache_dir = resolve_cache_type_dir("agentic", cache_root)
@@ -2259,7 +2276,11 @@ def analyze(
 
                 org_cache = OrgCache()
                 cached_sr = org_cache.get_cached(str(path_to_analyze.resolve()))
-                if cached_sr is not None:
+                if (
+                    cached_sr is not None
+                    and cached_sr.metadata.get("catalog_fingerprint")
+                    == catalog_fingerprint
+                ):
                     console.print(
                         f"[green]Org cache hit[/] for {source} " f"(~/.aibom/cache/org)"
                     )
@@ -2325,6 +2346,8 @@ def analyze(
                 output_format=output_format,
                 output_file=str(output_file) if output_file else None,
                 llm_config=llm_config,
+                kb_path=str(catalog.path) if catalog else None,
+                kb_resolved=True,
                 fail_on=fail_on_severity,
                 min_severity=severity_filter,
                 strict=strict,
@@ -2415,7 +2438,10 @@ def analyze(
                 org_cache.store(
                     str(path_to_analyze.resolve()),
                     ScanResult(
-                        metadata=run_metadata,
+                        metadata={
+                            **run_metadata,
+                            "catalog_fingerprint": catalog_fingerprint,
+                        },
                         sources=[
                             SourceResult(
                                 path=scan_path,
@@ -2443,13 +2469,15 @@ def analyze(
 
             _dispose_extraction(temp_dir)
 
-        from .package_freshness import enrich_analysis_outputs
+        if catalog:
+            from .package_freshness import enrich_analysis_outputs
 
-        enrich_analysis_outputs(
-            all_analysis_outputs,
-            no_network=no_network,
-            liveness_only_snapshot=liveness_only_snapshot,
-        )
+            enrich_analysis_outputs(
+                all_analysis_outputs,
+                db_path=catalog.path,
+                no_network=no_network,
+                liveness_only_snapshot=liveness_only_snapshot,
+            )
 
         run_metadata["completed_at"] = _utcnow_iso()
         run_metadata["error_count"] = len(run_errors)

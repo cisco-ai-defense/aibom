@@ -36,9 +36,8 @@ from ..catalog_db import CatalogDB
 from ..cst_parser import parse_source_code
 from ..db_loader import (
     DatabaseLoadError,
-    UnsupportedDatabaseSchemaError,
-    ensure_local_database,
-    require_supported_manifest_schema,
+    has_catalog_override,
+    resolve_scan_catalog,
 )
 from ..models import (
     AIComponent,
@@ -734,32 +733,22 @@ def _is_known_call(
 
 def _resolve_kb_path(context: ScanContext) -> Optional[Path]:
     """Locate the KB DuckDB file.  Returns ``None`` when unavailable."""
-    try:
-        require_supported_manifest_schema()
-    except UnsupportedDatabaseSchemaError as exc:
-        _LOGGER.warning("%s", exc)
-        return None
-
-    if context.kb_path:
+    if context.kb_resolved or (context.kb_path and not has_catalog_override()):
+        if not context.kb_path:
+            return None
         p = Path(context.kb_path)
-        if p.is_file():
-            return p
+        return p if p.is_file() else None
 
+    # Reuse the local selection between supports() and scan().
+    context.kb_resolved = True
     try:
-        return ensure_local_database()
-    except UnsupportedDatabaseSchemaError as exc:
-        _LOGGER.warning("%s", exc)
+        catalog = resolve_scan_catalog()
+    except DatabaseLoadError as exc:
+        _LOGGER.warning("Knowledge base unavailable: %s", exc)
+        context.kb_path = None
         return None
-    except (DatabaseLoadError, Exception):  # noqa: BLE001
-        pass
-
-    catalogs_dir = Path.home() / ".aibom" / "catalogs"
-    if catalogs_dir.is_dir():
-        dbs = sorted(catalogs_dir.glob("*.duckdb"), reverse=True)
-        if dbs:
-            return dbs[0]
-
-    return None
+    context.kb_path = str(catalog.path) if catalog else None
+    return catalog.path if catalog else None
 
 
 def _extract_frameworks_from_imports(

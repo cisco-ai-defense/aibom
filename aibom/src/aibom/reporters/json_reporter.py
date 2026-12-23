@@ -24,7 +24,7 @@ from collections.abc import Iterable
 from pathlib import Path, PurePosixPath
 from typing import IO, Any
 
-from ..kb.coverage import build_coverage_gaps
+from ..kb.coverage import build_coverage_gaps, report_kb_identity
 from ..models import AIComponent, ScanResult
 from .base import BaseReporter
 
@@ -181,9 +181,7 @@ def _aibom_payload(
     source_details = raw_metadata.pop("_report_source_details", {})
     raw_metadata.setdefault("report_schema_version", REPORT_SCHEMA_VERSION)
     try:
-        from ..kb.manager import KBManager
-
-        raw_metadata.update(KBManager().output_metadata())
+        raw_metadata.update(report_kb_identity(result))
     except Exception:
         _LOGGER.debug("Could not resolve installed KB metadata", exc_info=True)
     sources_out: dict[str, dict[str, Any]] = {}

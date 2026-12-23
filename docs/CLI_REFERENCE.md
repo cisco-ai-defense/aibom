@@ -40,7 +40,7 @@ cisco-aibom analyze [OPTIONS] [SOURCES]...
 | `--repo-topic` | — | Filter discovered repos by topic/tag. |
 | `--max-repos` | — | Max repos when using discovery (sorted by last push, most recent first). |
 | `--parallel-repos` | — | Number of repositories to scan in parallel (default `1`). |
-| `--skip-unchanged` | — | Skip repos whose HEAD is unchanged since last cached scan. Org-cache writes default to `~/.aibom/cache/org` and still read legacy locations for compatibility. |
+| `--skip-unchanged` | — | Reuse results when the repo's HEAD and catalog match the cached scan. Org-cache writes default to `~/.aibom/cache/org` and still read legacy locations for compatibility. |
 
 ### Output Options
 
@@ -98,11 +98,50 @@ the distinction between sanitized telemetry and raw full-trajectory diagnostics.
 | `--cache-dir` | Shared cache root. Defaults to `~/.aibom/cache` and stores `scan`, `agentic`, `org`, `model`, and `packages` caches beneath it. |
 | `--include-code-snippets` / `--no-code-snippets` | Include raw code snippets in per-finding decision annotations. Off by default. |
 | `--component-summary` / `--no-component-summary` | When `--output-format=json`, include a flat `component_summary` key in the report listing each non-test component as `{component_type, name, file_path, line_number}`, grouped by source and sorted by `(component_type, name)`. Intended for quick human review and demos; the full structured output is unchanged. Off by default. |
-| `--no-network` | Disable anonymous package-liveness freshness requests while retaining local snapshot fields. Also available as `AIBOM_NO_NETWORK`. |
+| `--no-network` | Disable S3 catalog refreshes and anonymous package-liveness requests while retaining local snapshot fields. Also available as `AIBOM_NO_NETWORK`. |
 | `--liveness-only-snapshot` | Use only package-liveness fields frozen into the selected knowledge base. Also available as `AIBOM_LIVENESS_ONLY_SNAPSHOT`. |
 
 See [Package liveness freshness](package-freshness.md) for the snapshot,
 privacy, retry, and output-field contract.
+
+### Use a custom DuckDB catalog
+
+Set an explicit local catalog to use it ahead of the saved pin and skip S3
+catalog downloads during `analyze`. The CLI checks the SHA-256 of the raw,
+uncompressed `.duckdb` file and stops the scan if the checksum differs. This
+local override skips publisher signature verification.
+
+From your project root, put your DuckDB file at `catalog/my-catalog.duckdb`
+and compute its checksum. Use your usual LLM settings for either scan command.
+
+```bash
+catalog_sha256=$(shasum -a 256 catalog/my-catalog.duckdb | awk '{print $1}')
+```
+
+To pass the file and checksum directly, set `AIBOM_DB_PATH` and
+`AIBOM_DB_SHA256` for the scan.
+
+```bash
+AIBOM_DB_PATH="$PWD/catalog/my-catalog.duckdb" AIBOM_DB_SHA256="$catalog_sha256" \
+  cisco-aibom analyze . -o json -O report.json
+```
+
+To keep the file and checksum together in a JSON manifest, set
+`AIBOM_MANIFEST_PATH` for the scan. Relative `duckdb_file` paths are resolved
+from the manifest's directory. If set, `AIBOM_DB_PATH` and `AIBOM_DB_SHA256`
+override the corresponding manifest fields.
+
+```bash
+cat > catalog/custom-manifest.json <<EOF
+{
+  "duckdb_file": "my-catalog.duckdb",
+  "duckdb_sha256": "$catalog_sha256"
+}
+EOF
+
+AIBOM_MANIFEST_PATH="$PWD/catalog/custom-manifest.json" \
+  cisco-aibom analyze . -o json -O report.json
+```
 
 ### Examples
 
@@ -296,10 +335,45 @@ cisco-aibom kb download [OPTIONS]
 Schema-v2 downloads validate the strict manifest before fetching the database,
 enforce `min_cli_version`, bound redirects and object sizes, verify the compressed
 SHA-256 and detached ECDSA P-256 signature, and only then atomically replace the
-active cache. A failed upgrade leaves the last-known-good KB active. The default
+active manifest. New installations keep one local directory per version under
+`catalogs/schema-v2/` in the AIBOM user data directory, for example `v2.4.0/`.
+A reinstall verifies the replacement before updating that directory. A failed
+upgrade leaves the last-known-good KB active. The default
 pointer is
 `https://cisco-ai-defense-public.s3.us-west-2.amazonaws.com/aibom/kb/manifest.json`;
 CLI 1.x release artifacts and their frozen schema-v1 manifest are unaffected.
+
+The CLI reads the signed release from the public pointer's embedded `release`
+or from the version's `release.json` for a signed exact-version download.
+It verifies the signature with the version-scoped `cosign.pub` from the same S3
+origin and checks the immutable version manifest against the signed SHA-256.
+Before activation, it checks the decompressed catalog's size and SHA-256 against
+the signed `installed_duckdb` values.
+Older signed versions need a `release.json` to support online exact-version
+downloads. Prefetched bundles use their version manifest directly.
+
+For public releases, the CLI records the latest accepted signed `published_at`
+for the S3 origin when it activates the catalog. It rejects older publications
+and accepts repeat checks of the same signed payload. Exact-version pins preserve
+that record. An authorized rollback can publish a known-good catalog with a newer
+`published_at`.
+
+Before reusing a V2 catalog, `analyze` verifies the installed DuckDB. It checks
+the size and SHA-256 recorded at installation or verifies the cached bundle for
+older installations. A mismatch stops the scan.
+
+If an installed database is missing, online `analyze` reinstalls the pinned
+version or downloads the latest signed release if there is no pin. It keeps the
+last accepted publication time when recovering the catalog. An offline scan
+reports that the catalog needs to be reinstalled.
+
+Without a pin, `analyze` reuses the verified catalog for 24 hours after a
+successful S3 manifest check. After that it checks the manifest and downloads
+a verified catalog if the release changed. The first online scan installs
+the catalog when one is missing. Failed refreshes leave the existing catalog
+active and can be retried on the next scan. Reports identify the catalog used
+by the scan. Use `kb download` to update immediately. Explicit local catalog
+overrides and `--no-network` prevent catalog downloads during `analyze`.
 
 ### `kb pin`
 
@@ -312,6 +386,11 @@ cisco-aibom kb pin --clear
 
 Selection precedence is explicit command option, saved pin, then the public
 schema-v2 pointer. An exact pin never falls back to another version.
+During `analyze`, an active catalog matching the pin is reused without
+checking the latest manifest. When switching pins online, the CLI verifies
+the requested release and reactivates a matching retained install if its
+local files pass verification. It downloads the catalog if no verified copy
+is available. With `--no-network`, the pinned catalog must already be active.
 
 ### `kb check`
 
@@ -405,6 +484,8 @@ cisco-aibom kb list-requests [OPTIONS]
 ## `cisco-aibom cache`
 
 Manage AIBOM cache entries under the shared cache root (`~/.aibom/cache` by default).
+Full scan results are cached by catalog version and checksum. A catalog update
+triggers a fresh scan even when the source is unchanged.
 
 ### `cache clear`
 
@@ -497,5 +578,5 @@ cisco-aibom plugin list
 | `CISCO_AIBOM_FRESHNESS_URL` | Optional package-freshness endpoint override. No default. |
 | `CISCO_AI_DEFENSE_API_KEY` | API key for KB request commands. |
 | `CISCO_AI_DEFENSE_API_BASE` | Regional API base URL for KB request commands. Same regional hosts as `AIBOM_POST_URL` (e.g. `https://api.security.cisco.com`, `https://api.eu.security.cisco.com`). No default. |
-| `CISCO_AIBOM_MANIFEST_URL` | KB manifest URL for `kb download` / `kb check`. No default. |
+| `CISCO_AIBOM_MANIFEST_URL` | Override the public regional S3 schema-v2 manifest for `kb download` and `kb check`. |
 | `AZURE_SUBSCRIPTION_ID` | Azure subscription ID for cloud scanning. |

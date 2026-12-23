@@ -20,14 +20,12 @@
 Usage:
     python scripts/build_catalog.py --output path/to/catalog.duckdb
     python scripts/build_catalog.py --output path/to/catalog.duckdb --merge-existing old.duckdb
-    python scripts/build_catalog.py --output path/to/catalog.duckdb --update-manifest
 """
 
 from __future__ import annotations
 
 import argparse
 import hashlib
-import json
 import sys
 from pathlib import Path
 
@@ -131,28 +129,6 @@ def build_catalog(
     return digest
 
 
-def update_manifest(digest: str, output_path: Path) -> None:
-    """Update the manifest.json with the new SHA-256 and file path."""
-    manifest_path = _SCRIPTS_DIR.parent / "src" / "aibom" / "manifest.json"
-    if not manifest_path.exists():
-        print(f"Warning: manifest.json not found at {manifest_path}")
-        return
-
-    with open(manifest_path, "r", encoding="utf-8") as f:
-        manifest = json.load(f)
-
-    manifest["duckdb_sha256"] = digest
-    # Use the tilde path form for the manifest
-    duckdb_filename = output_path.name
-    manifest["duckdb_file"] = f"~/.aibom/catalogs/{duckdb_filename}"
-
-    with open(manifest_path, "w", encoding="utf-8") as f:
-        json.dump(manifest, f, indent=2)
-        f.write("\n")
-
-    print(f"Updated manifest.json: duckdb_sha256={digest}")
-
-
 def main() -> None:
     parser = argparse.ArgumentParser(description="Build the AIBOM DuckDB catalog")
     parser.add_argument(
@@ -167,17 +143,9 @@ def main() -> None:
         default=None,
         help="Optional path to an existing DuckDB to merge entries from.",
     )
-    parser.add_argument(
-        "--update-manifest",
-        action="store_true",
-        help="Update src/aibom/manifest.json with the new SHA-256 and file path.",
-    )
     args = parser.parse_args()
 
-    digest = build_catalog(args.output, args.merge_existing)
-
-    if args.update_manifest:
-        update_manifest(digest, args.output)
+    build_catalog(args.output, args.merge_existing)
 
 
 if __name__ == "__main__":

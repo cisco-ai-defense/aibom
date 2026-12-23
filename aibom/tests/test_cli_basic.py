@@ -3,11 +3,13 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import json
-from unittest.mock import MagicMock, patch
+from unittest.mock import ANY, MagicMock, patch
 
+import pytest
 from typer.testing import CliRunner
 
-from aibom.cli import app
+from aibom.cli import ANALYZER_VERSION, app
+from aibom.db_loader import DatabaseLoadError, ScanCatalog
 from aibom.scan_pipeline import PipelineResult
 
 runner = CliRunner()
@@ -30,12 +32,49 @@ def test_analyze_rejects_legacy_ui_output_format():
     assert "Invalid output format" in result.output
 
 
-def test_analyze_rejects_schema_v2_manifest_without_traceback(
+@pytest.mark.parametrize(
+    ("flags", "env", "refresh"),
+    [
+        ([], {}, True),
+        (["--no-network"], {}, False),
+        ([], {"AIBOM_NO_NETWORK": "1"}, False),
+    ],
+)
+def test_analyze_refreshes_catalog_only_online(
+    tmp_path, monkeypatch, flags, env, refresh
+):
+    monkeypatch.delenv("AIBOM_NO_NETWORK", raising=False)
+    with (
+        patch("aibom.cli.ensure_llm_runtime_available"),
+        patch(
+            "aibom.cli.resolve_scan_catalog", side_effect=DatabaseLoadError("test")
+        ) as resolve,
+    ):
+        result = runner.invoke(
+            app,
+            [
+                "analyze",
+                str(tmp_path),
+                "--llm-model",
+                "test-model",
+                "--output-file",
+                str(tmp_path / "report.txt"),
+                *flags,
+            ],
+            env=env,
+        )
+
+    assert "Could not load knowledge base" in result.output
+    resolve.assert_called_once_with(refresh=refresh, resources=ANY)
+
+
+def test_analyze_rejects_unverified_catalog_override_without_traceback(
     monkeypatch,
     tmp_path,
 ):
     source_dir = tmp_path / "repo"
     source_dir.mkdir()
+    (tmp_path / "candidate.duckdb").write_bytes(b"not the expected catalog")
     manifest = tmp_path / "manifest.json"
     manifest.write_text(
         json.dumps(
@@ -49,19 +88,22 @@ def test_analyze_rejects_schema_v2_manifest_without_traceback(
     )
     monkeypatch.setenv("AIBOM_MANIFEST_PATH", str(manifest))
 
-    result = runner.invoke(
-        app,
-        [
-            "analyze",
-            str(source_dir),
-            "--llm-model",
-            "not-used",
-        ],
-    )
+    with patch("aibom.cli.ensure_llm_runtime_available"):
+        result = runner.invoke(
+            app,
+            [
+                "analyze",
+                str(source_dir),
+                "--llm-model",
+                "not-used",
+                "--output-file",
+                str(tmp_path / "report.txt"),
+            ],
+        )
 
     assert result.exit_code == 1
-    assert "Knowledge base upgrade required" in result.output
-    assert "requires cisco-aibom 2.x" in result.output
+    assert "Could not load knowledge base" in result.output
+    assert "checksum mismatch" in result.output
     assert "Traceback" not in result.output
 
 
@@ -221,6 +263,147 @@ def test_analyze_defaults_cache_root_for_scan_and_agentic(tmp_path):
     assert mock_load.call_args.args[0] == shared_root / "scan"
     assert mock_save.call_args.args[0] == shared_root / "scan"
     assert seen["agentic_cache_dir"] == shared_root / "agentic"
+
+
+def test_analyze_reports_the_selected_catalog_identity(tmp_path):
+    source = tmp_path / "repo"
+    source.mkdir()
+    (source / "app.py").write_text("print('hello')\n", encoding="utf-8")
+    report = tmp_path / "report.json"
+    catalog = ScanCatalog(
+        path=tmp_path / "kb-2.1.0.duckdb",
+        kb_version="2.1.0",
+        schema_version=2,
+        build_type="floor",
+    )
+    seen = []
+
+    def fake_pipeline_run(self):
+        seen.append(self.kb_path)
+        return PipelineResult(
+            components=[],
+            relationships=[],
+            agentic_risk_flags=[],
+            agentic_candidate_count=0,
+            external_deps=[],
+            timings=[],
+            total_elapsed_s=0.0,
+        )
+
+    with (
+        patch("aibom.cli.ensure_llm_runtime_available"),
+        patch("aibom.cli.resolve_cache_root", return_value=tmp_path / "cache"),
+        patch("aibom.cli.resolve_scan_catalog", return_value=catalog),
+        patch("aibom.scan_pipeline.ScanPipeline.run", fake_pipeline_run),
+    ):
+        result = runner.invoke(
+            app,
+            [
+                "analyze",
+                str(source),
+                "--output-format",
+                "json",
+                "--output-file",
+                str(report),
+                "--llm-model",
+                "test-model",
+            ],
+        )
+
+    assert result.exit_code == 0, result.output
+    assert seen == [str(catalog.path)]
+    payload = json.loads(report.read_text(encoding="utf-8"))
+    metadata = payload["aibom_analysis"]["metadata"]
+    assert metadata["kb_version"] == "2.1.0"
+    assert metadata["schema_version"] == 2
+    assert metadata["build_type"] == "floor"
+    assert metadata["cli_version"] == ANALYZER_VERSION
+
+
+@pytest.mark.parametrize("use_org_cache", [False, True], ids=["scan", "org"])
+def test_analyze_reuses_scan_results_only_for_the_same_catalog(tmp_path, use_org_cache):
+    from aibom.incremental import OrgCache
+    from aibom.models import ScanResult
+
+    source = tmp_path / "repo"
+    source.mkdir()
+    (source / "app.py").write_text("print('hello')\n", encoding="utf-8")
+    options = []
+    expected_hit = "Cache hit"
+    org_cache = OrgCache(base_dir=tmp_path / "org")
+    if use_org_cache:
+        (source / ".git").mkdir()
+        options.append("--skip-unchanged")
+        expected_hit = "Org cache hit"
+
+    original = ScanCatalog(
+        path=tmp_path / "original.duckdb",
+        kb_version="2.4.0",
+        schema_version=2,
+        build_type="floor",
+        sha256="a" * 64,
+    )
+    updated = ScanCatalog(
+        path=tmp_path / "updated.duckdb",
+        kb_version="2.5.0",
+        schema_version=2,
+        build_type="floor",
+        sha256=original.sha256,
+    )
+    rebuilt = ScanCatalog(
+        path=tmp_path / "rebuilt.duckdb",
+        kb_version=updated.kb_version,
+        schema_version=2,
+        build_type="floor",
+        sha256="b" * 64,
+    )
+    catalogs = [original, updated, rebuilt, rebuilt, None, None]
+    scan_result = PipelineResult(
+        components=[],
+        relationships=[],
+        agentic_risk_flags=[],
+        agentic_candidate_count=0,
+        external_deps=[],
+        timings=[],
+        total_elapsed_s=0.0,
+    )
+
+    with (
+        patch("aibom.cli.ensure_llm_runtime_available"),
+        patch("aibom.cli.resolve_scan_catalog", side_effect=catalogs),
+        patch("aibom.incremental.OrgCache", return_value=org_cache),
+        patch.object(org_cache, "_get_head_sha", return_value="unchanged"),
+        patch("aibom.scan_pipeline.ScanPipeline.run", return_value=scan_result) as run,
+    ):
+        if use_org_cache:
+            org_cache.store(str(source.resolve()), ScanResult())
+        for index, (catalog, expected_scans) in enumerate(
+            zip(catalogs, [1, 2, 3, 3, 4, 4], strict=True)
+        ):
+            report = tmp_path / f"report-{index}.json"
+            result = runner.invoke(
+                app,
+                [
+                    "analyze",
+                    str(source),
+                    "--output-format",
+                    "json",
+                    "--output-file",
+                    str(report),
+                    "--llm-model",
+                    "test-model",
+                    "--cache-dir",
+                    str(tmp_path / "cache"),
+                    *options,
+                ],
+            )
+            assert result.exit_code == 0, result.output
+            assert run.call_count == expected_scans
+            assert (expected_hit in result.output) == (index in {3, 5})
+            metadata = json.loads(report.read_text(encoding="utf-8"))["aibom_analysis"][
+                "metadata"
+            ]
+            assert metadata["kb_version"] == (catalog.kb_version if catalog else "")
 
 
 def test_analyze_component_summary_flag_adds_key_to_json_report(tmp_path):

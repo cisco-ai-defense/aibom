@@ -28,8 +28,7 @@ from cyclonedx.output.json import JsonV1Dot6
 from cyclonedx.schema import SchemaVersion
 from cyclonedx.validation.json import JsonValidator
 
-from ..kb.coverage import build_coverage_gaps
-from ..kb.manager import KBManager
+from ..kb.coverage import build_coverage_gaps, report_kb_identity
 from ..models import AIComponent, AIComponentType, ScanResult
 from .base import BaseReporter
 
@@ -162,7 +161,7 @@ def _build_bom(result: ScanResult) -> Bom:
         version=_tool_version(meta),
     )
     bom_meta = BomMetaData(tools=[tool])
-    identity = KBManager().output_metadata()
+    identity = report_kb_identity(result)
     properties = [
         _prop(f"cisco-aibom:{key}", str(value)) for key, value in identity.items()
     ]

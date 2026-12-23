@@ -24,6 +24,19 @@ from typing import Any
 from ..models import ScanResult
 
 
+def report_kb_identity(result: ScanResult) -> dict[str, Any]:
+    """Prefer the catalog identity captured when the scan started."""
+    keys = ("kb_version", "build_type", "schema_version", "cli_version")
+    if all(key in result.metadata for key in keys):
+        return {key: result.metadata[key] for key in keys}
+
+    # Older callers that render pre-existing scan results do not carry the
+    # scan-time stamp. Retain their reporter behavior.
+    from .manager import KBManager
+
+    return KBManager().output_metadata()
+
+
 def build_coverage_gaps(result: ScanResult) -> dict[str, Any] | None:
     """Group uncatalogued AI symbols by package for reports and requests."""
 
