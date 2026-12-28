@@ -287,6 +287,9 @@ _TEMPERATURE_MATRIX = [
     ("anthropic.claude-opus-4-7", "bedrock", False),
     ("eu.anthropic.claude-sonnet-5", "bedrock", False),
     ("apac.anthropic.claude-fable-5", "bedrock", False),
+    # Bedrock — Amazon Ergo rejects explicit temperature
+    ("us.amazon.ergo-1.0", "bedrock", False),
+    ("global.amazon.ergo-1.0", "bedrock_converse", False),
     # Native Anthropic
     ("claude-3-5-sonnet-20241022", "anthropic", True),
     ("claude-opus-4-1", "anthropic", True),  # 4.1 < 4.7 boundary
