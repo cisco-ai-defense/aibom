@@ -54,6 +54,10 @@ _TEMPERATURE_DEPRECATED_CLAUDE_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Amazon Ergo reasoning models on Bedrock reject an explicit ``temperature``.
+# Matched on the leaf id, like the Claude pattern above.
+_TEMPERATURE_REJECTING_ERGO_RE = re.compile(r"^ergo-", re.IGNORECASE)
+
 _BEDROCK_REGION_PREFIX_RE = re.compile(
     r"^(?:us|eu|apac|global)\.", re.IGNORECASE
 )
@@ -64,13 +68,15 @@ def _leaf_model_id(model_id: str) -> str:
 
     Drops any ``provider/`` prefix, then any Bedrock regional inference-profile
     prefix (``us.``/``eu.``/``apac.``/``global.``), then a leading
-    ``anthropic.`` vendor segment, so ``bedrock/us.anthropic.claude-opus-4-8``
-    and ``claude-opus-4-8`` both reduce to ``claude-opus-4-8``.
+    ``anthropic.`` or ``amazon.`` vendor segment, so
+    ``bedrock/us.anthropic.claude-opus-4-8`` and ``claude-opus-4-8`` both
+    reduce to ``claude-opus-4-8``.
     """
     leaf = model_id.rsplit("/", 1)[-1].strip()
     leaf = _BEDROCK_REGION_PREFIX_RE.sub("", leaf)
-    if leaf.lower().startswith("anthropic."):
-        leaf = leaf[len("anthropic."):]
+    for vendor in ("anthropic.", "amazon."):
+        if leaf.lower().startswith(vendor):
+            leaf = leaf[len(vendor):]
     return leaf
 
 
@@ -91,7 +97,8 @@ def _rejects_explicit_temperature(
     Covers OpenAI/Azure reasoning models (o-series, gpt-5.x) on any provider,
     and the newer Claude generation (Opus 4.7+, Sonnet 5+, Fable 5+) on the
     ``anthropic`` / ``bedrock`` providers (and their variants, and the
-    LangChain-inferred ``provider=None`` path for a bare ``claude-…`` id).
+    LangChain-inferred ``provider=None`` path for a bare ``claude-…`` id),
+    plus Amazon Ergo on the ``bedrock`` providers.
     Everywhere else ``temperature=0.0`` is accepted and kept for determinism.
     """
     leaf = _leaf_model_id(model_id)
@@ -101,6 +108,8 @@ def _rejects_explicit_temperature(
         "anthropic" in resolved_provider or "bedrock" in resolved_provider
     )
     if claude_capable_provider and _TEMPERATURE_DEPRECATED_CLAUDE_RE.match(leaf):
+        return True
+    if "bedrock" in (resolved_provider or "") and _TEMPERATURE_REJECTING_ERGO_RE.match(leaf):
         return True
     return False
 
@@ -214,6 +223,7 @@ _PROVIDER_IMPORT_HINTS: dict[str, tuple[str, str]] = {
     "openai": ("langchain_openai", "cisco-aibom[agentic,llm-openai]"),
     "azure_openai": ("langchain_openai", "cisco-aibom[agentic,llm-openai]"),
     "bedrock": ("langchain_aws", "cisco-aibom[agentic,llm-aws]"),
+    "bedrock_converse": ("langchain_aws", "cisco-aibom[agentic,llm-aws]"),
     "anthropic": ("langchain_anthropic", "cisco-aibom[agentic,llm-anthropic]"),
     "google_genai": ("langchain_google_genai", "cisco-aibom[agentic,llm-google]"),
 }

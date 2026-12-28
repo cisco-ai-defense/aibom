@@ -287,6 +287,9 @@ _TEMPERATURE_MATRIX = [
     ("anthropic.claude-opus-4-7", "bedrock", False),
     ("eu.anthropic.claude-sonnet-5", "bedrock", False),
     ("apac.anthropic.claude-fable-5", "bedrock", False),
+    # Bedrock — Amazon Ergo rejects explicit temperature
+    ("us.amazon.ergo-1.0", "bedrock", False),
+    ("global.amazon.ergo-1.0", "bedrock_converse", False),
     # Native Anthropic
     ("claude-3-5-sonnet-20241022", "anthropic", True),
     ("claude-opus-4-1", "anthropic", True),  # 4.1 < 4.7 boundary
@@ -688,3 +691,26 @@ def test_preflight_explicit_provider_missing_binding_raises_hint():
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@pytest.mark.parametrize("model", ["us.amazon.ergo-1.0", "global.amazon.ergo-1.0"])
+@pytest.mark.parametrize("provider", ["bedrock", "bedrock_converse"])
+def test_ergo_on_bedrock_omits_temperature(model, provider):
+    from aibom.llm_factory import _rejects_explicit_temperature
+
+    assert _rejects_explicit_temperature(model, provider)
+
+
+def test_other_amazon_models_keep_temperature():
+    from aibom.llm_factory import _rejects_explicit_temperature
+
+    assert not _rejects_explicit_temperature("us.amazon.nova-pro-v1:0", "bedrock")
+
+
+def test_bedrock_converse_has_install_hint():
+    from aibom.llm_factory import _PROVIDER_IMPORT_HINTS
+
+    assert _PROVIDER_IMPORT_HINTS["bedrock_converse"] == (
+        "langchain_aws",
+        "cisco-aibom[agentic,llm-aws]",
+    )

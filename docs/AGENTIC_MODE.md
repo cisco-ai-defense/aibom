@@ -72,6 +72,15 @@ cisco-aibom analyze ./my-app -o json -O report.json \
 
 Bedrock uses your configured AWS credentials (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_DEFAULT_REGION`). No `--llm-api-key` is needed.
 
+Some models, such as Amazon Ergo, only work through the Bedrock Converse API. Use `--llm-provider bedrock_converse` for them. Reasoning tokens count against the output limit on these models, so raise `--llm-max-tokens`:
+
+```bash
+cisco-aibom analyze ./my-app -o json -O report.json \
+  --llm-model us.amazon.ergo-1.0 \
+  --llm-provider bedrock_converse \
+  --llm-max-tokens 16000
+```
+
 ### Anthropic (direct)
 
 ```bash
