@@ -688,3 +688,26 @@ def test_preflight_explicit_provider_missing_binding_raises_hint():
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@pytest.mark.parametrize("model", ["us.amazon.ergo-1.0", "global.amazon.ergo-1.0"])
+@pytest.mark.parametrize("provider", ["bedrock", "bedrock_converse"])
+def test_ergo_on_bedrock_omits_temperature(model, provider):
+    from aibom.llm_factory import _rejects_explicit_temperature
+
+    assert _rejects_explicit_temperature(model, provider)
+
+
+def test_other_amazon_models_keep_temperature():
+    from aibom.llm_factory import _rejects_explicit_temperature
+
+    assert not _rejects_explicit_temperature("us.amazon.nova-pro-v1:0", "bedrock")
+
+
+def test_bedrock_converse_has_install_hint():
+    from aibom.llm_factory import _PROVIDER_IMPORT_HINTS
+
+    assert _PROVIDER_IMPORT_HINTS["bedrock_converse"] == (
+        "langchain_aws",
+        "cisco-aibom[agentic,llm-aws]",
+    )
