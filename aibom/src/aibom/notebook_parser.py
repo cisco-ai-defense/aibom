@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import warnings
 from pathlib import Path
 from typing import Union
@@ -32,6 +33,7 @@ from typing import Union
 import libcst as cst
 
 LOGGER = logging.getLogger(__name__)
+_UNPAIRED_SURROGATE = re.compile(r"[\ud800-\udfff]")
 
 
 def extract_code_from_notebook(notebook_path: Union[str, Path]) -> str:
@@ -53,7 +55,7 @@ def extract_code_from_notebook(notebook_path: Union[str, Path]) -> str:
     notebook_path = Path(notebook_path)
     try:
         data = json.loads(notebook_path.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError) as exc:
+    except (json.JSONDecodeError, UnicodeDecodeError, OSError) as exc:
         LOGGER.warning("Failed to read notebook %s: %s", notebook_path, exc)
         return ""
 
@@ -68,6 +70,10 @@ def extract_code_from_notebook(notebook_path: Union[str, Path]) -> str:
             source = "".join(source_lines)
         else:
             source = str(source_lines)
+
+        # JSON escapes can decode to unpaired surrogate code points. Normalize
+        # them before parsing so valid Python in this cell can still be scanned.
+        source = _UNPAIRED_SURROGATE.sub("\ufffd", source)
 
         cleaned_lines: list[str] = []
         for line in source.splitlines():

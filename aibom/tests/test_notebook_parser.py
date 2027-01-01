@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import libcst as cst
 import pytest
 
 from aibom.notebook_parser import extract_code_from_notebook
@@ -108,11 +109,19 @@ class TestNotebookParser(unittest.TestCase):
         nb_path.unlink()
 
     def test_keeps_cells_that_libcst_can_parse(self):
+        source = "type Row = dict[str, str]\nimport openai"
+        try:
+            cst.parse_module(source)
+        except cst.ParserSyntaxError:
+            self.skipTest(
+                "The installed LibCST doesn't support Python 3.12 type aliases"
+            )
+
         nb_path = _write_notebook(
             [
                 {
                     "cell_type": "code",
-                    "source": ["type Row = dict[str, str]\n", "import openai"],
+                    "source": [source],
                     "metadata": {},
                 },
             ]
@@ -121,6 +130,33 @@ class TestNotebookParser(unittest.TestCase):
         self.assertIn("type Row = dict[str, str]", code)
         self.assertNotIn("# NON-PYTHON:", code)
         nb_path.unlink()
+
+    def test_replaces_unpaired_surrogates_without_losing_code(self):
+        from aibom.cst_parser import parse_source_code
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            nb_path = _write_notebook(
+                [
+                    {
+                        "cell_type": "code",
+                        "source": ["# note \ud800\n", "import openai"],
+                    },
+                    {"cell_type": "code", "source": ["import anthropic"]},
+                ],
+                tmp_dir=tmp_dir,
+            )
+            code = extract_code_from_notebook(nb_path)
+            code.encode("utf-8")
+            result = parse_source_code(str(nb_path), code)
+
+        imports = {stmt for _, stmt in result.imports}
+        self.assertEqual(imports, {"import openai", "import anthropic"})
+
+    def test_invalid_utf8_notebook_is_skipped(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            nb_path = Path(tmp_dir) / "invalid.ipynb"
+            nb_path.write_bytes(b"\xff")
+            self.assertEqual(extract_code_from_notebook(nb_path), "")
 
     def test_empty_notebook(self):
         nb_path = _write_notebook([])
