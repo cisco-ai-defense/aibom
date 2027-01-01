@@ -36,7 +36,7 @@ class TestDependencyScanner:
                     "anthropic==0.25.0 \\\n"
                     "    --hash=sha256:0123abcd \\\n"
                     "    --hash=sha256:4567ef89\n"
-                    "langchain-core==0.2.0 --hash=sha256:89abcdef\n"
+                    "langchain-core==0.2.0  \t  --hash=sha256:89abcdef\n"
                 ),
                 "base.txt": "crewai==0.30.0  # from base\n",
             },
@@ -47,6 +47,7 @@ class TestDependencyScanner:
         assert by_name["anthropic"].sdk_version == "0.25.0"
         assert by_name["anthropic"].line_number == 3
         assert by_name["langchain-core"].sdk_version == "0.2.0"
+        assert by_name["langchain-core"].metadata["version_spec"] == "0.2.0"
         assert by_name["crewai"].sdk_version == "0.30.0"
 
     def test_requirements_txt_comment_line_ends_continuation(

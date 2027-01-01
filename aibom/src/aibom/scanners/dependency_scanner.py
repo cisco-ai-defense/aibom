@@ -281,7 +281,7 @@ def _parse_pep508_name_version(spec: str) -> tuple[str, str, bool, Optional[str]
 
 
 _REQUIREMENT_COMMENT = re.compile(r"(?:^|\s)#.*$")
-_REQUIREMENT_OPTION = re.compile(r"\s+--[A-Za-z].*$")
+_REQUIREMENT_OPTION = re.compile(r"\s--[A-Za-z].*$")
 
 
 def _strip_requirement_options(line: str) -> str:
@@ -295,7 +295,7 @@ def _strip_requirement_options(line: str) -> str:
     line = _REQUIREMENT_COMMENT.sub("", line).strip()
     if line.startswith("-"):
         return line
-    return _REQUIREMENT_OPTION.sub("", line)
+    return _REQUIREMENT_OPTION.sub("", line).rstrip()
 
 
 def _parse_requirements_txt(
